@@ -13,7 +13,7 @@ import json
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from conftest import DEVICE, STREAM, detection, rules_body
+from conftest import DEVICE, STREAM, detection, rules_body, ready_account
 
 from edge_hub.app import Hub
 
@@ -21,7 +21,7 @@ from edge_hub.app import Hub
 @pytest.fixture
 async def client(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
 
     async def publisher(topic, payload, qos=1):
         return None

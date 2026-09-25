@@ -13,7 +13,7 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from conftest import DEVICE, STREAM, status
+from conftest import DEVICE, STREAM, status, ready_account
 
 from edge_hub.app import Hub
 from edge_hub.http_api import PREVIEW_CACHE_MS
@@ -57,7 +57,7 @@ async def device():
 @pytest.fixture
 async def client(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     test_client = TestClient(TestServer(hub.api.build()))
     await test_client.start_server()
     test_client.hub = hub

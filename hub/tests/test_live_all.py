@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from conftest import DEVICE, STREAM, detection
+from conftest import DEVICE, STREAM, detection, ready_account
 
 from edge_hub.app import Hub
 
@@ -18,7 +18,7 @@ from edge_hub.app import Hub
 @pytest.fixture
 async def client(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     server = TestServer(hub.api.build())
     test_client = TestClient(server)
     await test_client.start_server()
@@ -65,7 +65,7 @@ async def test_batch_and_per_stream_answer_the_same_thing(client):
 
 async def test_live_needs_a_session(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     server = TestServer(hub.api.build())
     anon = TestClient(server)
     await anon.start_server()

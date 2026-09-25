@@ -10,6 +10,8 @@ from __future__ import annotations
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from conftest import ready_account
+
 from edge_hub.app import Hub
 from edge_hub.auth import COOKIE_NAME
 
@@ -18,7 +20,7 @@ IDLE_MS = 7 * 86_400_000
 
 async def serve(data_dir, clock):
     hub = Hub(data_dir, clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     client = TestClient(TestServer(hub.api.build()))
     await client.start_server()
     client.hub = hub

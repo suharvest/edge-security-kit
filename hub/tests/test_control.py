@@ -12,7 +12,7 @@ import json
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from conftest import DEVICE, STREAM, status
+from conftest import DEVICE, STREAM, status, ready_account
 
 from edge_hub.app import Hub
 from edge_hub.control import ControlPlane, ControlRejected, ControlTimeout
@@ -139,7 +139,7 @@ async def test_a_late_ack_lands_on_nobody_rather_than_the_next_request():
 @pytest.fixture
 async def client(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     bus = Bus()
     bus.control = hub.control
     hub.control.publisher = bus.publish
@@ -268,7 +268,7 @@ async def test_audit_is_readable_and_newest_first(client):
 
 async def test_control_endpoints_need_a_session(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     server = TestServer(hub.api.build())
     anon = TestClient(server)
     await anon.start_server()

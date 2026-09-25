@@ -160,6 +160,18 @@ class HttpApi:
         app.router.add_get("/{tail:.*}", self.static_handler)
 
     # -- auth ------------------------------------------------------------
+    # §7: while the initial password still has to be rotated, the session is
+    # good for nothing but the change form. Enforced here in the API rather
+    # than in the frontend because the frontend only routes to the form — a
+    # direct API client (curl, a stray tab) must be stopped server-side.
+    MUST_CHANGE_EXEMPT = (
+        "/api/health",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/password",
+        "/api/auth/session",
+    )
+
     @web.middleware
     async def auth_middleware(self, request: web.Request, handler: Any) -> web.StreamResponse:
         path = request.path
@@ -169,6 +181,14 @@ class HttpApi:
             session = self.hub.auth.resolve(request.cookies.get(COOKIE_NAME))
             if session is None:
                 return error("unauthenticated", 401)
+            if (
+                path not in self.MUST_CHANGE_EXEMPT
+                and self.hub.auth.must_change(session.username)
+            ):
+                return json_response(
+                    {"error": "password change required", "code": "password_change_required"},
+                    status=403,
+                )
             request[SESSION_KEY] = session
         return await handler(request)
 

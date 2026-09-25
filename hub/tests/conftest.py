@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO_ROOT / "contracts"))
 
 from edge_hub.alert_manager import AlertManager  # noqa: E402
 from edge_hub.app import Hub  # noqa: E402
+from edge_hub.auth import hash_password  # noqa: E402
 from edge_hub.clock import FakeClock  # noqa: E402
 from edge_hub.rules.engine import RuleEngine  # noqa: E402
 from edge_hub.storage import Storage  # noqa: E402
@@ -20,6 +21,18 @@ from edge_hub.storage import Storage  # noqa: E402
 DEVICE = "jetson-01"
 STREAM = "cam-0"
 SESSION = "sess-1"
+
+
+def ready_account(hub: Hub, password: str = "admin") -> None:
+    """Create the test account with ``must_change`` already cleared.
+
+    The API returns 403 for everything except the auth endpoints while
+    ``must_change`` is set (HUB_SPEC §7); tests exercising the authenticated
+    surface use a rotated account, and the must-change gate itself has its
+    own dedicated tests in test_http_api.py.
+    """
+    hub.auth.ensure_default_account(password=password)
+    hub.storage.set_auth("admin", hash_password(password), must_change=False)
 
 #: A vertical line at x=0.5 pointing downwards; left of it is side>0 (forward
 #: means left -> right), per contracts/MQTT.md.

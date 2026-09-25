@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from conftest import DEVICE, STREAM, detection, device_event, rules_body, status
+from conftest import DEVICE, STREAM, detection, device_event, rules_body, status, ready_account
 
 from edge_hub.app import Hub
 
@@ -25,7 +25,7 @@ VALID_RULES = {
 @pytest.fixture
 async def client(tmp_path, clock):
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     # Capture what the hub would publish; there is no broker in these tests.
     captured: list[tuple[str, bytes, int]] = []
 
@@ -87,7 +87,9 @@ async def test_login_sets_an_httponly_strict_cookie(client):
     response = await client.post("/api/auth/login",
                                 json={"username": "admin", "password": "admin"})
     assert response.status == 200
-    assert (await response.json())["must_change"] is True
+    # The fixture's account is pre-rotated (ready_account), so no forced change;
+    # the must-change flow itself is tested right below.
+    assert (await response.json())["must_change"] is False
     cookie = response.headers.get("Set-Cookie", "")
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
 
@@ -124,6 +126,41 @@ async def test_short_new_password_is_rejected(client):
     response = await client.post("/api/auth/password",
                                  json={"old_password": "admin", "new_password": "short"})
     assert response.status == 400
+
+
+# -- forced password change gates the whole API (§7) ----------------------
+async def test_must_change_locks_every_endpoint_but_the_auth_flow(tmp_path, clock):
+    """While must_change is set, only session/password/logout still answer."""
+    hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=None)
+    hub.auth.ensure_default_account(password="admin")  # must_change stays True
+    server = TestServer(hub.api.build())
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        response = await client.post("/api/auth/login",
+                                     json={"username": "admin", "password": "admin"})
+        assert (await response.json())["must_change"] is True
+        # The exempt endpoints answer normally.
+        assert (await client.get("/api/auth/session")).status == 200
+        assert (await client.post("/api/auth/logout")).status == 200
+        # Re-login (logout dropped the session) and check the gate.
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        for path in ("/api/alerts", "/api/devices", "/api/rules", "/api/live", "/api/config"):
+            gated = await client.get(path)
+            assert gated.status == 403, path
+            assert (await gated.json())["code"] == "password_change_required"
+        # The WS upgrade is refused too.
+        with pytest.raises(Exception):
+            ws = await client.ws_connect("/ws")
+            await ws.close()
+        # Rotating the password lifts the gate for the same session.
+        ok = await client.post("/api/auth/password",
+                               json={"old_password": "admin", "new_password": "hunter2hunter2"})
+        assert ok.status == 200
+        assert (await client.get("/api/alerts")).status == 200
+    finally:
+        await client.close()
+        await hub.shutdown()
 
 
 def test_initial_password_is_generated_not_fixed(tmp_path, clock):
@@ -498,7 +535,7 @@ async def test_built_frontend_is_served_when_present(tmp_path, clock):
     (dist / "index.html").write_text("<h1>hub ui</h1>")
     (dist / "app.js").write_text("console.log(1)")
     hub = Hub(tmp_path / "data", clock=clock, env={}, web_dir=dist)
-    hub.auth.ensure_default_account(password="admin")
+    ready_account(hub)
     server = TestServer(hub.api.build())
     test_client = TestClient(server)
     await test_client.start_server()
