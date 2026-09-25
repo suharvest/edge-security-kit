@@ -55,9 +55,16 @@ def validate_rules_body(body: Any) -> dict[str, Any]:
         if rule_id in seen:
             raise RulesError(f"duplicate rule id {rule_id!r}")
         seen.add(rule_id)
+        # Legacy bodies (early frontend builds) called this ``dwell_s``. Accept
+        # it only as a migration when ``dwell_seconds`` is absent, and never
+        # store both: two keys that drift apart would make the engine's
+        # ``get("dwell_seconds", 10)`` silently disagree with the UI.
+        if "dwell_seconds" not in zone and "dwell_s" in zone:
+            zone = {**zone, "dwell_seconds": zone["dwell_s"]}
         dwell = zone.get("dwell_seconds", 10)
         if isinstance(dwell, bool) or not isinstance(dwell, (int, float)) or dwell < 0:
             raise RulesError(f"zones[{index}].dwell_seconds: expected a non-negative number")
+        zone.pop("dwell_s", None)
         out = {**zone, "id": rule_id, "name": str(zone.get("name") or rule_id),
                "points": norm, "dwell_seconds": float(dwell)}
         zones.append(out)

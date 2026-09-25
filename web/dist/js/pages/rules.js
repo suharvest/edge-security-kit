@@ -4,7 +4,7 @@
 import { html, useState, useEffect, useMemo, useRef } from '../../vendor/preact-htm.js';
 import { t } from '../i18n.js';
 import { api, validationIssues } from '../api.js';
-import { useStore, commit, toast } from '../store.js';
+import { useStore, commit, getState, toast } from '../store.js';
 import { setQuery } from '../router.js';
 import { Icon } from '../icons.js';
 import { Field, Select, Confirm, Spinner } from '../components/ui.js';
@@ -31,7 +31,8 @@ function normalizeBody(raw) {
       id: z.id || uid('z'),
       name: z.name || ('zone_' + (i + 1)),
       points: (z.points || []).map((p) => [clamp01(Number(p[0])), clamp01(Number(p[1]))]),
-      dwell_s: z.dwell_s != null ? Number(z.dwell_s) : DEFAULT_DWELL,
+      dwell_seconds: z.dwell_seconds != null ? Number(z.dwell_seconds)
+        : (z.dwell_s != null ? Number(z.dwell_s) : DEFAULT_DWELL),
     })),
     lines: (b.lines || []).map((l, i) => ({
       id: l.id || uid('l'),
@@ -173,7 +174,7 @@ function RuleCanvas({ body, setBody, frame, previewSources, live, showLive, tool
     if (pts.length < 3) { setDraftZone([]); return; }
     const id = uid('z');
     commitBody((b) => {
-      b.zones.push({ id, name: 'zone_' + (b.zones.length + 1), points: pts, dwell_s: DEFAULT_DWELL });
+      b.zones.push({ id, name: 'zone_' + (b.zones.length + 1), points: pts, dwell_seconds: DEFAULT_DWELL });
     });
     setDraftZone([]);
     setSel({ kind: 'zone', id });
@@ -318,7 +319,7 @@ function RuleCanvas({ body, setBody, frame, previewSources, live, showLive, tool
             const r = bboxToRect(o.bbox, fit);
             return html`<g key=${'lb' + i} class="livebox">
               <rect x=${r.x} y=${r.y} width=${r.w} height=${r.h} />
-              <text x=${r.x + 2} y=${Math.max(10, r.y - 3)}>${(o.label || 'obj') + (o.track_id ? ' #' + o.track_id : '')}</text>
+              <text x=${r.x + 2} y=${Math.max(10, r.y - 3)}>${(o.label || t('rules.objLabel')) + (o.track_id ? ' #' + o.track_id : '')}</text>
             </g>`;
           })}
 
@@ -451,8 +452,8 @@ function RuleSidebar({ body, setBody, sel, setSel, issues, onSimulate, simBusy }
           ${body.zones.map((z) => row('zone', z, html`
             <label class="inline" onClick=${(e) => e.stopPropagation()}>
               <span>${t('rules.dwell')}</span>
-              <input class="num" type="number" min="0" step="1" value=${z.dwell_s}
-                     onInput=${(e) => patchZone(z.id, { dwell_s: Number(e.target.value) })} />
+              <input class="num" type="number" min="0" step="1" value=${z.dwell_seconds}
+                     onInput=${(e) => patchZone(z.id, { dwell_seconds: Number(e.target.value) })} />
               <span>${t('rules.dwellUnit')}</span>
               <i class="hint" title=${t('rules.dwellHint')}>?</i>
             </label>
@@ -515,6 +516,14 @@ export function RulesPage() {
       const list = Array.isArray(res) ? res : (res && res.devices) || [];
       setDevices(list);
       commit({ devices: list });
+      // Single-device / single-stream sites (the common small install) should
+      // not face an empty editor: preselect the only choice there is.
+      const q0 = getState().route.query;
+      if (!q0.device_id && list.length === 1) {
+        const sids0 = streamIds(list[0]);
+        if (!q0.stream_id && sids0.length === 1) setQuery({ device_id: list[0].device_id, stream_id: sids0[0] });
+        else setQuery(Object.assign({}, q0, { device_id: list[0].device_id }));
+      }
     }).catch((e) => { if (e.status !== 401) toast(t('devices.loadFailed', { msg: errMsg(e) }), 'error'); });
   }, []);
 

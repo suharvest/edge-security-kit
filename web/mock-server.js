@@ -116,7 +116,7 @@ const rules = {
       rev: 4,
       updated_ms: Date.now() - 3600e3,
       body: {
-        zones: [{ id: 'z-seed1', name: 'restricted_area', points: [[0.12, 0.45], [0.44, 0.36], [0.58, 0.72], [0.16, 0.86]], dwell_s: 10 }],
+        zones: [{ id: 'z-seed1', name: 'restricted_area', points: [[0.12, 0.45], [0.44, 0.36], [0.58, 0.72], [0.16, 0.86]], dwell_seconds: 10 }],
         lines: [{ id: 'l-seed1', name: 'gate_line', start: [0.62, 0.22], end: [0.9, 0.68], direction: 'forward' }],
         features: {},
         cooldown: 30,
@@ -124,7 +124,7 @@ const rules = {
     },
     'cam-02': {
       rev: 1, updated_ms: Date.now() - 7200e3,
-      body: { zones: [{ id: 'z-seed2', name: 'dock_zone', points: [[0.2, 0.2], [0.8, 0.25], [0.75, 0.8], [0.25, 0.75]], dwell_s: 15 }], lines: [], features: {}, cooldown: 30 },
+      body: { zones: [{ id: 'z-seed2', name: 'dock_zone', points: [[0.2, 0.2], [0.8, 0.25], [0.75, 0.8], [0.25, 0.75]], dwell_seconds: 15 }], lines: [], features: {}, cooldown: 30 },
     },
   },
   'rk3588-02': {
