@@ -37,7 +37,9 @@ export function layoutFor(tiles) {
 export function gridStyle(tiles) {
   const { cols } = layoutFor(tiles);
   const rows = Math.ceil(tiles / cols);
-  return `grid-template-columns:repeat(${cols},1fr);grid-template-rows:repeat(${rows},1fr)`;
+  // minmax(0,1fr): a bare 1fr column grows to its content's min-content width,
+  // which at phone widths overflows the viewport instead of shrinking the tile.
+  return `grid-template-columns:repeat(${cols},minmax(0,1fr));grid-template-rows:repeat(${rows},minmax(0,1fr))`;
 }
 
 // Flatten devices into wall tiles. Order is stable (device, then stream) so a
@@ -64,15 +66,14 @@ export function tilesFor(devices, tiles) {
           typeof stream.conf_threshold === 'number' ? stream.conf_threshold : null,
         live_url: stream.live_url || null,
         preview_url: stream.preview_url || null,
-        // The overlay is drawn in the picture's own box, not the tile's. A tile
-        // is 16:9 and a source may be 4:3; with the picture letterboxed inside
-        // and the overlay stretched across the whole tile, every box would sit
-        // off the person by the pad. `frame` comes from the status message, so
-        // a stream that does not report it gets no aspect and the two stay
-        // locked together by filling the tile instead.
+        // `frame` comes from the status message, so a stream that does not
+        // report it falls back to 16:9 — the common case — rather than to no
+        // aspect at all. An empty `style` attribute would still match
+        // `.tile-frame:has(> .tile-media[style])` in the CSS, which switches
+        // the box to width:auto/height:100% and collapses it to zero width.
         aspect: stream.frame && stream.frame.w && stream.frame.h
           ? stream.frame.w + '/' + stream.frame.h
-          : null,
+          : '16/9',
       });
     });
   });

@@ -98,7 +98,7 @@ export function LoginPage() {
           <//>
         `}
 
-        ${err ? html`<p class="err-text">${err}</p>` : null}
+        ${err ? html`<p class="err-text" role="alert">${err}</p>` : null}
         <button class="btn btn-primary btn-block" type="submit" disabled=${busy}>
           ${busy ? t('common.loading') : (mustChange ? t('login.changeSubmit') : t('login.submit'))}
         </button>

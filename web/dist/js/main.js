@@ -5,7 +5,7 @@ import { api, setUnauthorizedHandler } from './api.js';
 import { useStore, commit, getState, toast } from './store.js';
 import { startRouter, navigate } from './router.js';
 import { TopBar } from './components/topbar.js';
-import { Toasts } from './components/ui.js';
+import { Toasts, Spinner } from './components/ui.js';
 import { AlertsPage } from './pages/alerts.js';
 import { DevicesPage } from './pages/devices.js';
 import { WallPage } from './pages/wall.js';
@@ -88,6 +88,15 @@ function App() {
     if (st.session.user && st.session.checked) ensureWs();
   }, [st.session.user, st.session.checked]);
 
+  // The session is resolved asynchronously from GET /api/auth/session, and
+  // `!session.user` is true both while that request is in flight and after a
+  // definitive 401. Rendering LoginPage for the former made the login form
+  // double as the loading state, so a reload sometimes painted the login page
+  // for a signed-in operator until the session resolved. `checked` is only set
+  // once the answer is in, so the spinner — never the form — covers the wait.
+  if (!st.session.checked) {
+    return html`<div class="app app-loading"><${Spinner} /></div>`;
+  }
   if (path === '/login' || !st.session.user) {
     return html`<div class="app"><${LoginPage} /><${Toasts} /></div>`;
   }

@@ -32,10 +32,10 @@ const ok = (name) => { n += 1; console.log('  ok', name); };
   ok('auto layout is the smallest that fits, capped at 9');
 }
 {
-  assert.equal(gridStyle(6), 'grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,1fr)');
-  assert.equal(gridStyle(4), 'grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(2,1fr)');
-  assert.equal(gridStyle(9), 'grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr)');
-  assert.equal(gridStyle(2), 'grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(1,1fr)');
+  assert.equal(gridStyle(6), 'grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr))');
+  assert.equal(gridStyle(4), 'grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr))');
+  assert.equal(gridStyle(9), 'grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr))');
+  assert.equal(gridStyle(2), 'grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(1,minmax(0,1fr))');
   ok('6 is 3x2 and 9 is 3x3, rows derived from columns');
 }
 {
@@ -84,7 +84,19 @@ const DEVICES = [
   assert.equal(visible.length, 2);
   assert.equal(visible[1].name, 'North gate', 'a named stream shows its name');
   assert.equal(tilesFor(DEVICES, 9).visible[0].name, 'cam-0', 'an unnamed one falls back to its id');
-  ok('the visible set is capped by the layout and names fall back to the id');
+  // A stream that reports no frame size must still get an aspect ratio: an
+  // empty `style` attribute on .tile-media matches the `:has(> .tile-media[style])`
+  // CSS selector, which switches the box to width:auto/height:100% and
+  // collapses it to zero width on the wall.
+  assert.equal(visible[1].aspect, '16/9', 'a missing frame size falls back to 16:9');
+  assert.equal(tilesFor(DEVICES, 9).visible[0].aspect, '16/9');
+  ok('the visible set is capped by the layout, names fall back to the id, aspect falls back to 16:9');
+}
+{
+  const withFrame = tilesFor([{ device_id: 'x', online: true, streams: [
+    { stream_id: 'cam-0', state: 'running', fps: 1, frame: { w: 1280, h: 960 } }] }], 4);
+  assert.equal(withFrame.visible[0].aspect, '1280/960');
+  ok('a reported frame size becomes the tile aspect ratio');
 }
 {
   assert.deepEqual(tilesFor(undefined, 4), { visible: [], total: 0 });

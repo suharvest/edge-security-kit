@@ -100,11 +100,15 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 
 /* ---- topbar ---- */
 .topbar {
-  display: flex; align-items: center; gap: 16px; padding: 0 14px; height: 46px;
+  display: flex; align-items: center; gap: 10px 16px; padding: 0 14px; min-height: 46px;
   background: var(--bg2); border-bottom: 1px solid var(--line); flex: none;
+  flex-wrap: wrap; padding-block: 4px;
 }
 .brand { display: flex; align-items: center; gap: 7px; font-weight: 600; color: var(--fg); }
-.tabs { display: flex; gap: 4px; }
+/* At narrow widths the tabs scroll inside their own strip rather than pushing
+   the language/user controls off-screen (the English labels alone are ~710px
+   wide at 390px viewport). */
+.tabs { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
 .tab {
   color: var(--fg2); text-decoration: none; padding: 6px 12px; border-radius: var(--radius);
   display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
@@ -112,7 +116,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 .tab:hover { background: var(--bg3); color: var(--fg); }
 .tab-on { background: var(--bg3); color: var(--fg); box-shadow: inset 0 -2px 0 var(--accent); }
 .tab-badge { background: var(--new); color: #1b1005; border-radius: 9px; padding: 0 5px; font-size: 11px; font-weight: 700; }
-.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .conn { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--fg2); }
 .conn .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
 .conn-ok .dot { background: var(--ok); }
@@ -123,6 +127,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 .lang button.on { color: var(--fg); font-weight: 600; }
 .user { font-size: 12px; color: var(--fg2); }
 
+/* ---- session bootstrap ---- */
+.app-loading { display: flex; align-items: center; justify-content: center; height: 100%; }
+
 /* ---- login ---- */
 .login-wrap { display: flex; align-items: center; justify-content: center; height: 100%; padding: 24px; }
 .login-card { width: 340px; background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
@@ -130,7 +137,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 .login-head h1 { flex: 1; font-size: 15px; margin: 0; }
 
 /* ---- workbench ---- */
-.wb { display: grid; grid-template-columns: 232px 1fr; height: 100%; min-height: 0; }
+.wb { display: grid; grid-template-columns: 232px minmax(0, 1fr); height: 100%; min-height: 0; }
 .filters { border-right: 1px solid var(--line); padding: 12px; background: var(--bg2); overflow: auto; }
 .filters h2 { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 11px; text-transform: uppercase; }
 .wb-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
@@ -210,9 +217,18 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 .card-line2 { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg2); flex-wrap: wrap; }
 .card-line2 .dim { font-size: 11px; }
 .card-line3 { display: flex; gap: 10px; font-size: 11px; flex-wrap: wrap; }
-.card-right { display: flex; flex-direction: column; gap: 5px; align-items: stretch; justify-content: center; min-width: 210px; }
+.card-right { display: flex; flex-direction: column; gap: 5px; align-items: stretch; justify-content: center; min-width: 210px; max-width: 260px; }
 .disp-row { display: flex; gap: 5px; }
 .disp-row .btn { flex: 1; }
+/* 390px: a card row cannot fit a thumbnail + text + a 210px button column,
+   so it stacks instead of squeezing text to a character per line and clipping
+   the dismiss button. */
+@media (max-width: 560px) {
+  .card { flex-direction: column; }
+  .card .snap { width: 100%; height: auto; aspect-ratio: 16/9; object-fit: cover; }
+  .card-right { min-width: 0; max-width: none; flex-direction: row; flex-wrap: wrap; }
+  .card-right .btn { flex: 1; }
+}
 
 .state-badge {
   display: flex; flex-direction: column; gap: 1px; font-size: 11px; padding: 4px 6px;
@@ -289,7 +305,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
 .save-status.bad { color: var(--bad); }
 .save-status.saving { color: var(--fg2); }
 
-.rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 300px; }
+.rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; }
 .canvas-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .toolbar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .tool {
@@ -433,6 +449,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #2f6fed55; border
   overflow: hidden;
 }
 .tile-down { border-color: #4a2222; }
+/* Online but picture unreachable: greyed like an offline tile, with the veil
+   carrying the reason instead of a green dot over black. */
+.tile-unreachable { border-color: #4b535e; }
+.tile-unreachable .tile-still { filter: grayscale(1) brightness(.55); }
 .tile-frame {
   position: relative; flex: 1; min-height: 0; background: #06080b;
   display: flex; align-items: center; justify-content: center;

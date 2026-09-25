@@ -206,7 +206,7 @@ function Snapshot({ a, onOpen, thumb }) {
                      title=${label}><span>${label}</span></div>`;
   }
   return html`
-    <img class=${'snap' + (thumb ? '' : ' snap-big')} src=${url} alt="snapshot" loading="lazy"
+    <img class=${'snap' + (thumb ? '' : ' snap-big')} src=${url} alt=${t('alerts.snapshotAlt')} loading="lazy"
          onError=${() => setFailed(true)} onClick=${onOpen} />`;
 }
 
@@ -279,13 +279,13 @@ function DetailModal({ a, onClose, devices }) {
         <dt>${t('alerts.rule')}</dt><dd>${a.rule_name}</dd>
         <dt>${t('alerts.device')}</dt><dd class="mono">${a.device_id}/${a.stream_id}</dd>
         <dt>${t('alerts.state')}</dt><dd>${t('alerts.state.' + a.state)}${a.acted_by ? ' · ' + a.acted_by : ''}</dd>
-        <dt>ts</dt><dd class="mono">${absTime(alertTs(a))}</dd>
+        <dt>${t('alerts.time')}</dt><dd class="mono">${absTime(alertTs(a))}</dd>
         <dt>${t('alerts.track')}</dt><dd class="mono">${a.track_id}</dd>
         ${a.score != null ? html`<dt>${t('alerts.score')}</dt><dd class="mono">${Number(a.score).toFixed(3)}</dd>` : null}
         ${a.direction ? html`<dt>${t('alerts.direction')}</dt><dd>${t('rules.dir.' + a.direction)}</dd>` : null}
         ${a.dwell_s != null ? html`<dt>${t('alerts.dwell')}</dt><dd class="mono">${a.dwell_s}s</dd>` : null}
-        ${a.bbox ? html`<dt>bbox</dt><dd class="mono">${JSON.stringify(a.bbox)}</dd>` : null}
-        <dt>event_id</dt><dd class="mono">${a.event_id || '—'}</dd>
+        ${a.bbox ? html`<dt>${t('alerts.bbox')}</dt><dd class="mono">${JSON.stringify(a.bbox)}</dd>` : null}
+        <dt>${t('alerts.eventId')}</dt><dd class="mono">${a.event_id || '—'}</dd>
       </dl>
     <//>`;
 }
@@ -326,7 +326,7 @@ function UndoBar() {
   const label = u.kind === 'ack' ? t('undo.acked', { n: u.ids.length }) : t('undo.dismissed', { n: u.ids.length });
   const frac = Math.max(0, Math.min(1, (u.deadline - Date.now()) / UNDO_MS));
   return html`
-    <div class="undobar">
+    <div class="undobar" role="status" aria-live="polite">
       <span>${label}</span>
       <button class="btn btn-ghost" onClick=${undoNow}>${Icon.undo({ size: 14 })} ${t('undo.undo')}</button>
       <span class="undo-count">${t('undo.seconds', { s: left })}</span>
@@ -453,7 +453,7 @@ export function AlertsPage() {
           </div>` : null}
 
         ${st.newSinceScroll > 0 ? html`
-          <button class="newbar" onClick=${backToTop}>${Icon.up({ size: 14 })} ${t('alerts.newBanner', { n: st.newSinceScroll })}</button>` : null}
+          <button class="newbar" role="status" aria-live="polite" onClick=${backToTop}>${Icon.up({ size: 14 })} ${t('alerts.newBanner', { n: st.newSinceScroll })}</button>` : null}
 
         <div class="alert-list" ref=${listRef} onScroll=${onScroll}>
           ${st.alertsError ? html`<div class="err-text pad">${st.alertsError}</div>` : null}

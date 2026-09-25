@@ -16,7 +16,7 @@ function ConnBadge() {
     offline: { cls: 'bad', text: t('conn.offline') },
   };
   const m = map[st.conn] || map.offline;
-  return html`<span class=${'conn conn-' + m.cls} title=${m.text}><i class="dot"></i>${m.text}</span>`;
+  return html`<span class=${'conn conn-' + m.cls} title=${m.text} role="status" aria-live="polite"><i class="dot"></i>${m.text}</span>`;
 }
 
 // Streams reported on software decode become a badge count on the Devices tab

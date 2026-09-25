@@ -31,10 +31,63 @@ function readLayout() {
 
 // ---------------------------------------------------------------- tile ------
 
+//: How long a tile's picture may take to show first bytes before it is called
+//: unreachable, and how often reachability is re-probed. The iframe onError
+//: event never fires for a network failure (DNS, refused connection — the
+//: element just stays black), so reachability is probed independently: an
+//: Image pointed at the live URL fires onload on the first decoded frame and
+//: onerror on a hard network failure, same-origin or not.
+const PICTURE_TIMEOUT_MS = 6000;
+const PICTURE_PROBE_MS = 15000;
+
 function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
   const boxes = overlayBoxes(live, now);
   const { zones, lines } = overlayShapes(rules);
   const [failed, setFailed] = useState(false);
+  const [reason, setReason] = useState(null);
+
+  // Periodic reachability probe for the live picture. A tile that is "online"
+  // with a green dot but a black iframe is the worst reading on a wall: it
+  // looks like an empty corridor instead of a broken one. The probe re-runs,
+  // so a camera that comes back is restored without a reload.
+  useEffect(() => {
+    if (!tile.online || !tile.live_url) return undefined;
+    let dead = false;
+    let img = null;
+    const fail = (why) => {
+      if (dead) return;
+      setFailed(true);
+      setReason(why);
+    };
+    const probe = () => {
+      img = new Image();
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (!settled) { settled = true; fail('wall.reason.timeout'); }
+      }, PICTURE_TIMEOUT_MS);
+      img.onload = () => {
+        clearTimeout(timeout);
+        if (settled || dead) return;
+        settled = true;
+        setFailed(false);
+        setReason(null);
+      };
+      img.onerror = () => {
+        clearTimeout(timeout);
+        if (settled || dead) return;
+        settled = true;
+        fail('wall.reason.network');
+      };
+      img.src = tile.live_url;
+    };
+    probe();
+    const timer = setInterval(probe, PICTURE_PROBE_MS);
+    return () => {
+      dead = true;
+      clearInterval(timer);
+      if (img) { img.onload = null; img.onerror = null; }
+    };
+  }, [tile.online, tile.live_url]);
 
   // An offline tile falls back to the hub's cached still: the last thing the
   // camera actually saw beats a black rectangle, as long as it is labelled.
@@ -43,9 +96,9 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
     : api.streamPreviewUrl(tile.device_id, tile.stream_id);
 
   return html`
-    <div class=${'tile' + (tile.online ? '' : ' tile-down')} key=${tile.key}>
+    <div class=${'tile' + (tile.online ? '' : ' tile-down') + (failed ? ' tile-unreachable' : '')} key=${tile.key}>
       <div class="tile-frame">
-       <div class="tile-media" style=${tile.aspect ? `aspect-ratio:${tile.aspect}` : ''}>
+       <div class="tile-media" style=${'aspect-ratio:' + (tile.aspect || '16/9')}>
         ${tile.online && tile.live_url && !failed
           ? html`<iframe class="tile-live" src=${src} title=${tile.name}
                          loading="lazy" onError=${() => setFailed(true)}></iframe>`
@@ -70,10 +123,12 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
             </span>`)}
         </div>
        </div>
-        ${!tile.online ? html`
+        ${!tile.online || failed ? html`
           <div class="tile-veil">
-            <span>${Icon.warn({ size: 16 })} ${t('wall.state.' + tile.state)}</span>
-            <small>${t('wall.lastSnapshot')}</small>
+            <span>${Icon.warn({ size: 16 })} ${failed ? t('wall.unreachable') : t('wall.state.' + tile.state)}</span>
+            ${failed
+              ? html`<small>${t('wall.unreachableWhy', { reason: reason ? t(reason) : t('wall.reason.timeout') })}</small>`
+              : html`<small>${t('wall.lastSnapshot')}</small>`}
           </div>` : null}
       </div>
       <footer class="tile-bar">

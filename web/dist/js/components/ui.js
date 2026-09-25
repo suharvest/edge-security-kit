@@ -28,7 +28,7 @@ export function Toasts() {
   const st = useStore();
   if (!st.toasts.length) return null;
   return html`
-    <div class="toasts">
+    <div class="toasts" role="status" aria-live="polite">
       ${st.toasts.map((x) => html`
         <div class=${'toast toast-' + x.kind} key=${x.id} onClick=${() => dropToast(x.id)}>
           ${x.kind === 'error' ? Icon.warn({ size: 14 }) : x.kind === 'ok' ? Icon.check({ size: 14 }) : null}
