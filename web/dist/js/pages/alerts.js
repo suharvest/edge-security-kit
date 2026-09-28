@@ -85,15 +85,23 @@ function computeStats(rows) {
     if (a.state === 'new') s.pending += 1;
     else if (a.state === 'acked') s.acked += 1;
     else if (a.state === 'dismissed') s.dismissed += 1;
-    const r = (s.byRule[a.rule_name] = s.byRule[a.rule_name] || { total: 0, dismissed: 0 });
+    const r = (s.byRule[a.rule_name] = s.byRule[a.rule_name] || { total: 0, acked: 0, dismissed: 0 });
     r.total += 1;
+    if (a.state === 'acked') r.acked += 1;
     if (a.state === 'dismissed') r.dismissed += 1;
   });
+  // FP-rate denominators count only DECIDED alerts (acked + dismissed), for
+  // the overall figure and per rule alike -- pending rows are not evidence
+  // either way, and counting them in the per-rule denominator made a rule
+  // with many unhandled alerts look artificially clean.
+  // `null` (not 0) when nothing has been decided yet: showing "0%" for an
+  // empty decided set reads as "no false positives ever".
   const decided = s.acked + s.dismissed;
-  s.fpRate = decided ? s.dismissed / decided : 0;
+  s.fpRate = decided ? s.dismissed / decided : null;
   Object.keys(s.byRule).forEach((k) => {
     const r = s.byRule[k];
-    r.rate = r.total ? r.dismissed / r.total : 0;
+    r.decided = r.acked + r.dismissed;
+    r.rate = r.decided ? r.dismissed / r.decided : null;
   });
   return s;
 }
@@ -161,15 +169,23 @@ function FilterPanel({ f, set, devices, rules, onExport }) {
 }
 
 function ShiftStats({ stats }) {
-  const hot = Object.keys(stats.byRule).filter((k) => stats.byRule[k].rate > FP_WARN && stats.byRule[k].total >= 4);
+  const hot = Object.keys(stats.byRule).filter((k) => {
+    const r = stats.byRule[k];
+    return r.rate !== null && r.rate > FP_WARN && r.decided >= 4;
+  });
   return html`
     <div class="stats">
       <div class="stat"><b>${stats.total}</b><span>${t('stats.total')}</span></div>
       <div class="stat stat-new"><b>${stats.pending}</b><span>${t('stats.pending')}</span></div>
       <div class="stat"><b>${stats.acked}</b><span>${t('stats.acked')}</span></div>
       <div class="stat"><b>${stats.dismissed}</b><span>${t('stats.fp')}</span></div>
-      <div class=${'stat' + (stats.fpRate > FP_WARN ? ' stat-warn' : '')}>
-        <b>${pct(stats.fpRate)}%</b><span>${t('stats.fpRate')}</span>
+      <div class=${'stat' + (stats.fpRate !== null && stats.fpRate > FP_WARN ? ' stat-warn' : '')}
+           title=${t('stats.scope', { n: stats.total, cap: PAGE_LIMIT })}>
+        <b>${stats.fpRate === null ? '\u2014' : pct(stats.fpRate) + '%'}</b>
+        <span>${t('stats.fpRate')}</span>
+        <small class="stat-sub">
+          ${stats.fpRate === null ? t('stats.noSample') : t('stats.sample', { n: stats.acked + stats.dismissed })}
+        </small>
       </div>
       ${hot.length ? html`
         <div class="stat-hint">
@@ -214,7 +230,7 @@ function AlertCard({ a, flash, batch, checked, onCheck, onOpen, ruleStats, devic
   const dev = devices.find((d) => d.device_id === a.device_id);
   const liveUrl = (findStream(dev, a.stream_id) || {}).live_url || a.live_url || null;
   const rs = ruleStats[a.rule_name];
-  const hotRule = rs && rs.rate > FP_WARN && rs.total >= 4;
+  const hotRule = rs && rs.rate !== null && rs.rate > FP_WARN && rs.decided >= 4;
   const disp = (kind) => stage(kind, [a.id]);
 
   return html`

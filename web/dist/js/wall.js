@@ -80,6 +80,53 @@ export function tilesFor(devices, tiles) {
   return { visible: out.slice(0, tiles), total: out.length };
 }
 
+// What the picture-reachability probe may load. The stream's live_url is an
+// HTML page (the device's /live/<stream> answers text/html), so pointing an
+// Image at it always fires onerror and marks a HEALTHY tile unreachable.
+// The probe must load the JPEG preview instead; when the device did not
+// publish one, the hub's same-origin proxy still answers with a JPEG.
+export function pictureProbeUrl(tile, proxyUrl) {
+  if (!tile) return null;
+  return tile.preview_url || proxyUrl || null;
+}
+
+// Poll driver with an in-flight guard and a per-call timeout. A plain
+// setInterval(fn, 500) stacks requests on a slow network: tick N+1 starts
+// while tick N is still hanging, and nothing bounds how long one call may
+// hang. Here a tick is skipped while the previous call is in flight, the
+// call is aborted after timeoutMs, and stop() cancels the in-flight request
+// so an unmounted page never handles a late response.
+export function startGuardedPoll(fn, { intervalMs, timeoutMs }) {
+  let alive = true;
+  let inflight = null;
+  const tick = async () => {
+    if (!alive || inflight) return;
+    const ctrl = new AbortController();
+    const killer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    inflight = ctrl;
+    try { await fn(ctrl.signal); } finally {
+      if (killer) clearTimeout(killer);
+      inflight = null;
+    }
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  return () => {
+    alive = false;
+    clearInterval(timer);
+    if (inflight) inflight.abort();
+  };
+}
+
+// Fingerprint of a rules payload. The wall re-polls rules at a low rate so a
+// screen that stays open picks up edits saved from another browser, but
+// swapping state on every poll for an unchanged payload re-renders every tile
+// for nothing; compare the signature and keep the old object when nothing
+// changed.
+export function rulesSignature(body) {
+  return JSON.stringify(body || {});
+}
+
 // One line the operator reads before looking at any picture (the overview rule):
 // how many streams there are, how many are live, and whether anything is on a
 // fallback decode path.
@@ -132,6 +179,30 @@ export function overlayBoxes(entry, nowMs) {
     };
   }).filter((b) => b.width > 0 && b.height > 0)
     .map((b) => Object.assign(b, { frame }));
+}
+
+// One tile's detection data is stale when an entry exists but has aged out.
+// A stream that NEVER produced an entry is not stale -- the detector may simply
+// have nothing to report; calling that "interrupted" would cry wolf on every
+// quiet camera.
+export function detEntryStale(entry, nowMs) {
+  return !!entry && !!entry.received_ms && nowMs - entry.received_ms > OVERLAY_STALE_MS;
+}
+
+// The wall-level detection feed state, kept deliberately separate from the
+// picture state (tile.online / reachability probe) and from "zero targets":
+//   'down'  -- no successful /live poll within the stale window (overlay poll
+//              failing; every box on the wall is suspect)
+//   'stale' -- polls succeed but at least one stream's data aged out (the hub
+//              answers, the detector does not publish)
+//   'live'  -- fresh data; an empty detections list here genuinely means
+//              "nobody in the scene", and the wall may show no boxes.
+// `lastOkMs` advances only on a successful poll, so a failing feed is caught
+// even when the last received entries were empty.
+export function detFeedState(liveMap, nowMs, lastOkMs) {
+  if (!lastOkMs || nowMs - lastOkMs > OVERLAY_STALE_MS) return 'down';
+  const entries = liveMap instanceof Map ? Array.from(liveMap.values()) : (liveMap || []);
+  return entries.some((e) => detEntryStale(e, nowMs)) ? 'stale' : 'live';
 }
 
 // Rule shapes for a stream, in the same percentage space as the boxes, so the

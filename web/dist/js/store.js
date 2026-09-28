@@ -62,8 +62,27 @@ export function dropToast(id) {
 
 // ---- alert list helpers -------------------------------------------------
 
+// Hard bound on the in-browser alert list. The server prunes by retention,
+// but nothing pruned the browser: a wall-mounted screen receiving pushes for
+// days would grow this array without limit and slow every re-render. The cap
+// drops the OLDEST rows first (the list is newest-first). Rows inside an open
+// undo window are kept past the cap so Undo never loses them; a row the
+// operator opened in the detail modal falls back to its own snapshot, so
+// evicting it from the list does not blank the dialog.
+export const ALERT_CAP = 1000;
+
+function capAlerts(list) {
+  if (list.length <= ALERT_CAP) return list;
+  const keep = new Set((state.undo && state.undo.ids) || []);
+  const out = [];
+  for (const a of list) {
+    if (out.length < ALERT_CAP || keep.has(a.id)) out.push(a);
+  }
+  return out;
+}
+
 export function setAlerts(rows) {
-  state.alerts = rows.slice().sort(byIdDesc);
+  state.alerts = capAlerts(rows.slice().sort(byIdDesc));
   state.lastAlertId = state.alerts.reduce((m, a) => Math.max(m, a.id), 0);
   commit();
 }
@@ -79,7 +98,7 @@ export function upsertAlert(alert) {
     commit();
     return 'update';
   }
-  state.alerts = [alert].concat(state.alerts).sort(byIdDesc);
+  state.alerts = capAlerts([alert].concat(state.alerts).sort(byIdDesc));
   if (alert.id > state.lastAlertId) state.lastAlertId = alert.id;
   commit();
   return 'new';

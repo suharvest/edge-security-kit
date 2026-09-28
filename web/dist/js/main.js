@@ -20,6 +20,10 @@ import { eventLabel } from './util.js';
 function toLogin() {
   const st = getState();
   stopWs();
+  // The start latch must drop with the socket: leaving it set made ensureWs()
+  // a no-op after a re-login, so the page looked fine while alert and device
+  // pushes silently stayed dead.
+  wsStarted = false;
   commit({ session: { user: null, checked: true, mustChange: false } });
   if (st.route.path !== '/login') navigate('/login');
 }

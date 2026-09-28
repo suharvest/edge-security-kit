@@ -20,6 +20,7 @@ export class NetworkError extends Error {
 async function req(method, path, body, opts = {}) {
   let res;
   const init = { method, credentials: 'same-origin', headers: {} };
+  if (opts.signal) init.signal = opts.signal;
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -104,8 +105,9 @@ export const api = {
 
   live: (d, s) => req('GET', '/live/' + encodeURIComponent(d) + '/' + encodeURIComponent(s)),
   // Batch form for the video wall: one request covers every tile, so a
-  // screenful of overlay boxes comes from the same instant.
-  liveAll: () => req('GET', '/live'),
+  // screenful of overlay boxes comes from the same instant. Accepts an
+  // AbortSignal so the wall's guarded poll can bound a hanging call.
+  liveAll: (opts) => req('GET', '/live', undefined, opts),
 
   config: () => req('GET', '/config'),
   putConfig: (body) => req('PUT', '/config', body),

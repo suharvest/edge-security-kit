@@ -7,6 +7,12 @@ import { t } from './i18n.js';
 
 const PING_MS = 30000;
 const BACKOFF = [1000, 2000, 4000, 8000, 16000, 30000];
+// Catch-up paging: the server answers after_id in ascending id order and caps
+// each page, so a gap wider than one page needs repeated requests. The page
+// cap stops a pathological loop (e.g. ids not advancing) without ever
+// truncating a realistic outage silently: 20 pages x 500 rows = 10k alerts.
+const CATCHUP_PAGE_LIMIT = 500;
+const CATCHUP_MAX_PAGES = 20;
 
 let sock = null;
 let tries = 0;
@@ -129,15 +135,26 @@ async function catchUp() {
   if (!st.session.user) return;
   if (st.lastAlertId > 0) {
     try {
-      const res = await api.alerts({ after_id: st.lastAlertId, limit: 500 });
-      const rows = Array.isArray(res) ? res : (res && res.alerts) || [];
-      rows.forEach((a) => {
-        if (upsertAlert(a) === 'new') {
-          commit({ newSinceScroll: getState().newSinceScroll + 1 });
-          hooks.onNewAlert(a);
-        }
-      });
-      if (rows.length) toast(t('conn.connected'), 'ok', 2500);
+      let after = st.lastAlertId;
+      let got = 0;
+      for (let page = 0; page < CATCHUP_MAX_PAGES; page += 1) {
+        const res = await api.alerts({ after_id: after, limit: CATCHUP_PAGE_LIMIT });
+        const rows = Array.isArray(res) ? res : (res && res.alerts) || [];
+        if (!rows.length) break;
+        rows.forEach((a) => {
+          if (upsertAlert(a) === 'new') {
+            commit({ newSinceScroll: getState().newSinceScroll + 1 });
+            hooks.onNewAlert(a);
+          }
+        });
+        got += rows.length;
+        const maxId = rows.reduce((m, a) => Math.max(m, a.id || 0), after);
+        // A short page means the gap is filled; an un-advancing cursor means
+        // the server is not paging as expected — stop rather than spin.
+        if (rows.length < CATCHUP_PAGE_LIMIT || maxId === after) break;
+        after = maxId;
+      }
+      if (got) toast(t('conn.connected'), 'ok', 2500);
     } catch (e) { /* the next reconnect retries */ }
   }
   const stale = getState().alerts.filter(

@@ -16,12 +16,22 @@ import {
   LAYOUT_TILES, autoLayout, gridStyle, tilesFor, wallSummary, indexLive,
   overlayBoxes, overlayShapes, clampConf, CONF_MIN, CONF_MAX, CONF_STEP,
   maskSource, validateSource, validateStreamId, suggestStreamId,
+  detFeedState, detEntryStale, pictureProbeUrl, startGuardedPoll,
+  rulesSignature,
 } from '../wall.js';
 
 //: Overlay poll rate. Detectors publish at 5 fps and the boxes are a position
 //: indicator, not the picture; 500 ms is one request per second per wall
 //: regardless of how many tiles are on it.
 const OVERLAY_INTERVAL_MS = 500;
+//: One overlay call may take at most this long before it is aborted; without
+//: a bound, a hanging request would freeze the overlay clock's data forever
+//: and the guarded poll would never fire again.
+const OVERLAY_TIMEOUT_MS = 4000;
+//: Rule shapes change only when someone saves them, but a wall that stays
+//: open for days must still pick up saves made from another browser. A low
+//: rate is enough: the overlay is not drawn from this response frame-by-frame.
+const RULES_REFRESH_MS = 15000;
 const LAYOUT_KEY = 'wall.tiles';
 
 function readLayout() {
@@ -31,16 +41,18 @@ function readLayout() {
 
 // ---------------------------------------------------------------- tile ------
 
-//: How long a tile's picture may take to show first bytes before it is called
+//: How long a tile's picture may take to decode a frame before it is called
 //: unreachable, and how often reachability is re-probed. The iframe onError
 //: event never fires for a network failure (DNS, refused connection — the
-//: element just stays black), so reachability is probed independently: an
-//: Image pointed at the live URL fires onload on the first decoded frame and
-//: onerror on a hard network failure, same-origin or not.
+//: element just stays black), so reachability is probed independently. The
+//: probe must load a JPEG: live_url is an HTML page and an Image pointed at
+//: it always errors, which used to mark healthy tiles unreachable (S2). The
+//: probe therefore targets preview_url, falling back to the hub's same-origin
+//: JPEG proxy; the iframe keeps showing live_url.
 const PICTURE_TIMEOUT_MS = 6000;
 const PICTURE_PROBE_MS = 15000;
 
-function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
+function Tile({ tile, live, rules, now, detStale, onConf, onRemove, big }) {
   const boxes = overlayBoxes(live, now);
   const { zones, lines } = overlayShapes(rules);
   const [failed, setFailed] = useState(false);
@@ -52,6 +64,9 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
   // so a camera that comes back is restored without a reload.
   useEffect(() => {
     if (!tile.online || !tile.live_url) return undefined;
+    const probeUrl = pictureProbeUrl(
+      tile, api.streamPreviewUrl(tile.device_id, tile.stream_id));
+    if (!probeUrl) return undefined;
     let dead = false;
     let img = null;
     const fail = (why) => {
@@ -78,7 +93,7 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
         settled = true;
         fail('wall.reason.network');
       };
-      img.src = tile.live_url;
+      img.src = probeUrl;
     };
     probe();
     const timer = setInterval(probe, PICTURE_PROBE_MS);
@@ -87,7 +102,7 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
       clearInterval(timer);
       if (img) { img.onload = null; img.onerror = null; }
     };
-  }, [tile.online, tile.live_url]);
+  }, [tile.online, tile.live_url, tile.preview_url, tile.device_id, tile.stream_id]);
 
   // An offline tile falls back to the hub's cached still: the last thing the
   // camera actually saw beats a black rectangle, as long as it is labelled.
@@ -122,6 +137,10 @@ function Tile({ tile, live, rules, now, onConf, onRemove, big }) {
               #${b.track_id} · ${b.score.toFixed(2)}
             </span>`)}
         </div>
+        ${detStale && tile.online && !failed ? html`
+          <span class="det-stale-tag" role="status">
+            ${Icon.warn({ size: 12 })} ${t('wall.detStaleTile')}
+          </span>` : null}
        </div>
         ${!tile.online || failed ? html`
           <div class="tile-veil">
@@ -273,6 +292,14 @@ export function WallPage() {
   const [live, setLive] = useState(new Map());
   const [rules, setRules] = useState({});
   const [now, setNow] = useState(Date.now());
+  // Seeded with the mount time, not 0: the feed gets one stale window to
+  // deliver before the wall calls it lost -- otherwise every page load would
+  // flash "detection feed lost" until the first poll lands.
+  const [detOkAt, setDetOkAt] = useState(() => Date.now());
+  // Hub clock minus browser clock, learned on each successful poll. Box ages
+  // are compared against hub timestamps (received_ms), so the overlay clock
+  // must follow the hub, not the wall screen's possibly-skewed clock.
+  const clockOffset = useRef(0);
   const [adding, setAdding] = useState(false);
   const [full, setFull] = useState(false);
   const rootRef = useRef(null);
@@ -283,26 +310,58 @@ export function WallPage() {
   const { visible, total } = tilesFor(devices, tiles);
 
   // Overlay poll. One request per tick for the whole wall, so the cost is flat
-  // in the number of tiles (HUB_SPEC §4, GET /live).
+  // in the number of tiles (HUB_SPEC §4, GET /live). The poll is guarded: a
+  // tick is skipped while the previous request is still in flight, each call
+  // is aborted after OVERLAY_TIMEOUT_MS, and unmounting cancels the in-flight
+  // request (S3 — a plain setInterval stacked hanging requests on slow links).
   useEffect(() => {
-    let alive = true;
-    const tick = async () => {
+    const stop = startGuardedPoll(async (signal) => {
       try {
-        const payload = await api.liveAll();
-        if (!alive) return;
+        const payload = await api.liveAll({ signal });
+        const serverNow = payload.now_ms || Date.now();
+        clockOffset.current = serverNow - Date.now();
         setLive(indexLive(payload));
-        setNow(payload.now_ms || Date.now());
-      } catch (e) { /* a dropped poll is the next tick's problem */ }
-    };
-    tick();
-    const timer = setInterval(tick, OVERLAY_INTERVAL_MS);
-    return () => { alive = false; clearInterval(timer); };
+        setDetOkAt(serverNow);
+      } catch (e) {
+        // Not silent: detOkAt stops advancing, so once the data ages past the
+        // stale window the wall shows the "detection feed lost" pill and every
+        // tile with old data gets a stale badge. The next success clears both.
+      }
+    }, { intervalMs: OVERLAY_INTERVAL_MS, timeoutMs: OVERLAY_TIMEOUT_MS });
+    return stop;
   }, []);
 
-  // Rule shapes change only when someone saves them, so they are fetched once
-  // rather than on the overlay tick.
+  // The overlay clock advances on its own timer, NOT on poll success. Box
+  // staleness is judged against this clock; the old code updated it only when
+  // a poll succeeded, so a failing feed froze the clock and pinned the last
+  // boxes on screen forever.
   useEffect(() => {
-    api.rules().then((res) => setRules(res.rules || res || {})).catch(() => {});
+    const timer = setInterval(() => setNow(Date.now() + clockOffset.current), OVERLAY_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Rule shapes are re-polled at a low rate: a wall that stays open used to
+  // keep drawing the zones as they were at page load, so rules saved from
+  // another browser never reached this screen (S1). State is swapped only
+  // when the payload actually changed, so quiet polls cost no re-render.
+  const rulesSig = useRef('');
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const res = await api.rules();
+        if (!alive) return;
+        const body = res.rules || res || {};
+        const sig = rulesSignature(body);
+        if (sig !== rulesSig.current) {
+          rulesSig.current = sig;
+          setRules(body);
+        }
+      } catch (e) { /* keep drawing the last known rules */ }
+    };
+    load();
+    const timer = setInterval(load, RULES_REFRESH_MS);
+    return () => { alive = false; clearInterval(timer); };
   }, [st.devices.length]);
 
   // Fullscreen for an HDMI screen: F toggles, Esc leaves. The listener is on
@@ -375,12 +434,18 @@ export function WallPage() {
     else localStorage.removeItem(LAYOUT_KEY);
   };
 
+  const feed = detFeedState(live, now, detOkAt);
+
   return html`
     <div class=${'wall' + (full ? ' wall-full' : '')} ref=${rootRef}>
       <div class="wall-head">
         <div class="wall-summary">
           <span class="sum-big">${summary.live}<small>/${summary.streams}</small></span>
           <span class="sum-label">${t('wall.liveOf')}</span>
+          ${feed === 'down' ? html`
+            <span class="pill pill-bad" role="status">${t('wall.detDown')}</span>`
+            : feed === 'stale' ? html`
+              <span class="pill pill-warn" role="status">${t('wall.detStale')}</span>` : null}
           ${summary.down ? html`
             <span class="pill pill-bad">${t('wall.downCount', { n: summary.down })}</span>` : null}
           ${summary.sw_decode ? html`
@@ -406,6 +471,16 @@ export function WallPage() {
           </button>
         </div>
       </div>
+      <p class="wall-intro">${t('wall.intro')}</p>
+      <details class="wall-legend" open>
+        <summary>${t('wall.legendTitle')}</summary>
+        <ul>
+          <li><i class="sw sw-zone"></i>${t('wall.legendZone')}</li>
+          <li><i class="sw sw-line"></i>${t('wall.legendLine')}</li>
+          <li><i class="sw sw-box"></i>${t('wall.legendBox')}</li>
+          <li><i class="sw sw-tag">#1 · 0.87</i>${t('wall.legendTag')}</li>
+        </ul>
+      </details>
       ${!visible.length
         ? html`<${Empty} text=${t('wall.empty')} />`
         : html`
@@ -413,6 +488,7 @@ export function WallPage() {
             ${visible.map((tile) => html`
               <${Tile} key=${tile.key} tile=${tile} big=${tiles <= 4}
                        live=${live.get(tile.key)} now=${now}
+                       detStale=${feed === 'down' || detEntryStale(live.get(tile.key), now)}
                        rules=${(rules[tile.device_id] || {})[tile.stream_id]
                          && (rules[tile.device_id][tile.stream_id].body
                            || rules[tile.device_id][tile.stream_id])}
