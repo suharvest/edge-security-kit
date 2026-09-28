@@ -9,8 +9,9 @@ import assert from 'node:assert/strict';
 import {
   LAYOUT_TILES, autoLayout, layoutFor, gridStyle, tilesFor, wallSummary,
   indexLive, overlayBoxes, overlayShapes, OVERLAY_STALE_MS,
+  detFeedState, detEntryStale,
   clampConf, CONF_MIN, CONF_MAX, maskSource, validateSource, validateStreamId,
-  suggestStreamId,
+  suggestStreamId, pictureProbeUrl, startGuardedPoll, rulesSignature,
 } from '../dist/js/wall.js';
 
 let n = 0;
@@ -249,6 +250,129 @@ const RULES = {
   assert.equal(suggestStreamId(['cam-0', 'cam-1']), 'cam-2');
   assert.equal(suggestStreamId(['cam-1']), 'cam-0');
   ok('the dialog suggests the first free cam-N');
+}
+
+// --- detection feed state ---------------------------------------------------
+// The three states the wall must tell apart: video connection (tile state,
+// tested above), detection feed (here), and "zero targets right now" -- which
+// is 'live' with no boxes, never an error.
+{
+  const liveEntry = { received_ms: NOW - 100, payload: { detections: [] } };
+  const oldEntry = { received_ms: NOW - OVERLAY_STALE_MS - 1, payload: { detections: [] } };
+  const map = (rows) => new Map(rows.map((r, i) => ['dev/cam-' + i, r]));
+
+  // Polls succeeding, all data fresh: live. Empty detections stays 'live' --
+  // "nobody in the scene" is a valid, trustworthy reading.
+  assert.equal(detFeedState(map([liveEntry]), NOW, NOW - 100), 'live');
+  assert.equal(detFeedState(new Map(), NOW, NOW - 100), 'live');
+
+  // Polls succeeding but one stream's data aged out: stale.
+  assert.equal(detFeedState(map([liveEntry, oldEntry]), NOW, NOW - 100), 'stale');
+
+  // No successful poll within the window: down -- even if the last entries
+  // were empty, and even on a fresh wall that never received anything.
+  assert.equal(detFeedState(map([liveEntry]), NOW, NOW - OVERLAY_STALE_MS - 1), 'down');
+  assert.equal(detFeedState(new Map(), NOW, 0), 'down');
+  ok('feed state separates live / stale-data / poll-down, and zero targets is live');
+}
+{
+  const entry = { received_ms: NOW - OVERLAY_STALE_MS - 1 };
+  assert.equal(detEntryStale(entry, NOW), true);
+  assert.equal(detEntryStale({ received_ms: NOW - 100 }, NOW), false);
+  // A stream that never produced an entry is NOT stale: the detector may
+  // simply have nothing to report; badging it would cry wolf on quiet cameras.
+  assert.equal(detEntryStale(undefined, NOW), false);
+  assert.equal(detEntryStale(null, NOW), false);
+  ok('a missing entry is not stale, an aged-out one is');
+}
+
+// --- picture reachability probe (S2) ------------------------------------------
+// The probe loads a JPEG, never the live page: live_url is text/html and an
+// Image pointed at it always errors, which used to mark a healthy tile
+// unreachable and drop it to the single-frame fallback.
+{
+  const tile = { preview_url: 'http://d/preview/cam-0.jpg', live_url: 'http://d/live/cam-0' };
+  assert.equal(pictureProbeUrl(tile, '/api/p'), 'http://d/preview/cam-0.jpg');
+  // No device preview: the hub's same-origin proxy still answers with a JPEG.
+  assert.equal(pictureProbeUrl({ live_url: 'http://d/live/cam-0' }, '/api/p'), '/api/p');
+  assert.equal(pictureProbeUrl({ live_url: 'http://d/live/cam-0' }, null), null);
+  assert.equal(pictureProbeUrl(null, '/api/p'), null);
+  // The probe URL is never the HTML live page.
+  assert.notEqual(pictureProbeUrl(tile, '/api/p'), tile.live_url);
+  ok('probe targets the JPEG preview (or hub proxy), never the HTML live page');
+}
+
+// --- guarded poll (S3) ----------------------------------------------------------
+// The wall polls every 500 ms; on a slow link a plain setInterval stacks
+// hanging requests. The guard must skip overlapping ticks, bound one call by
+// the timeout, and cancel the in-flight call on stop.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+{
+  let running = 0;
+  let maxRunning = 0;
+  let calls = 0;
+  // A call that hangs far past the interval must never overlap the next tick.
+  const stop = startGuardedPoll(async () => {
+    calls += 1;
+    running += 1;
+    maxRunning = Math.max(maxRunning, running);
+    await sleep(120);
+    running -= 1;
+  }, { intervalMs: 30, timeoutMs: 1000 });
+  await sleep(200);
+  stop();
+  assert.equal(maxRunning, 1, 'a slow call must not overlap the next tick');
+  assert.ok(calls >= 2, 'poll keeps ticking after slow calls finish');
+  ok('slow calls never overlap, and the poll recovers after each one');
+}
+{
+  // The timeout aborts a call that never settles, freeing the next tick.
+  let calls = 0;
+  let aborted = 0;
+  const stop = startGuardedPoll(async (signal) => {
+    calls += 1;
+    // Like the page's fn: handle the abort itself so the poll loop stays alive.
+    await new Promise((_, rej) => {
+      signal.addEventListener('abort', () => { aborted += 1; rej(new Error('aborted')); });
+    }).catch(() => {});
+  }, { intervalMs: 20, timeoutMs: 40 });
+  await sleep(150);
+  stop();
+  assert.ok(aborted >= 1, 'a hanging call is aborted after the timeout');
+  assert.ok(calls >= 2, 'the poll fires again once the hung call was aborted');
+  ok('a hanging call is aborted after timeoutMs and the poll continues');
+}
+{
+  // stop() cancels the in-flight request: its signal is aborted, and no new
+  // tick starts afterwards.
+  let calls = 0;
+  let sawAbort = false;
+  const stop = startGuardedPoll(async (signal) => {
+    calls += 1;
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, 100);
+      signal.addEventListener('abort', () => { sawAbort = true; clearTimeout(t); reject(new Error('aborted')); });
+    }).catch(() => {});
+  }, { intervalMs: 1000, timeoutMs: 5000 });
+  await sleep(20); // first tick is in flight
+  stop();
+  await sleep(150);
+  assert.equal(calls, 1);
+  assert.equal(sawAbort, true, 'stop() aborts the in-flight call');
+  ok('stop() cancels the in-flight request and halts the poll');
+}
+
+// --- rules refresh signature (S1) ---------------------------------------------
+// The wall re-polls rules so a long-open screen picks up edits from another
+// browser; the signature keeps unchanged payloads from re-rendering the wall.
+{
+  const body = { 'dev/cam-0': { zones: [{ id: 'z1', points: [[0, 0], [1, 0], [1, 1]] }], lines: [] } };
+  assert.equal(rulesSignature(body), rulesSignature(JSON.parse(JSON.stringify(body))));
+  const changed = JSON.parse(JSON.stringify(body));
+  changed['dev/cam-0'].zones[0].points[0] = [0.5, 0.5];
+  assert.notEqual(rulesSignature(body), rulesSignature(changed));
+  assert.equal(rulesSignature(undefined), rulesSignature({}));
+  ok('rules signature is stable for unchanged payloads and changes with the shapes');
 }
 
 console.log(`\n${n} wall assertions passed`);

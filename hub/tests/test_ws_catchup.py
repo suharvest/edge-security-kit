@@ -111,6 +111,52 @@ async def test_alerts_raised_while_the_socket_is_down_are_recovered_by_after_id(
         await reconnected.close()
 
 
+async def test_a_gap_wider_than_one_page_is_fully_walkable(client):
+    """ws.js catchUp() pages `after_id + limit=500` until a short page. The
+    server contract that loop relies on: ascending ids, a cursor that advances
+    to the page max, and a final short/empty page -- verified here over a gap
+    of 500 + 7 alerts raised while the socket was down."""
+    hub = client.hub
+    await client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+    hub.storage.put_rules(DEVICE, STREAM, rules_body(lines=[]), hub.clock.wall_ms())
+
+    ws = await client.ws_connect("/ws")
+    try:
+        await walk_into_zone(hub, track_id=1)
+        seen = await drain_alert_new(ws, 1)
+    finally:
+        await ws.close()
+    last_alert_id = seen[0]["id"]
+
+    extra = 500 + 7
+    for track_id in range(2, 2 + extra):
+        await walk_into_zone(hub, track_id=track_id)
+
+    # Page the gap exactly the way ws.js does: cursor starts at the last
+    # rendered id, advances to each page's max, stops at a short page.
+    recovered: list[int] = []
+    after = last_alert_id
+    for _ in range(20):
+        body = await (await client.get(f"/api/alerts?after_id={after}&limit=500")).json()
+        rows = body["alerts"]
+        if not rows:
+            break
+        ids = [a["id"] for a in rows]
+        assert ids == sorted(ids), "catch-up pages must arrive in ascending id order"
+        assert not set(ids) & set(recovered), "pages must not overlap"
+        recovered.extend(ids)
+        if len(rows) < 500:
+            break
+        after = max(ids)
+
+    assert len(recovered) == extra
+    assert last_alert_id not in recovered
+    # Termination proof: the cursor is past every stored alert, so the loop's
+    # next request would be a short (empty) page.
+    body = await (await client.get(f"/api/alerts?after_id={max(recovered)}&limit=500")).json()
+    assert body["alerts"] == []
+
+
 async def test_after_id_returns_nothing_when_the_socket_missed_nothing(client):
     hub = client.hub
     await client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
