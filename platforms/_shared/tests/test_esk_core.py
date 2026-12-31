@@ -504,9 +504,13 @@ def test_r2_major2_late_first_frame_past_deadline_is_rejected_and_never_publishe
 
 
 def test_r2_major3_publish_barrier_blocks_stale_worker_after_remove_and_readd(monkeypatch):
-    """Major 3: worker blocked inside health() cannot emit detections after remove + re-add."""
+    """Major 3 / R3 Minor 1: real running worker blocked inside health() survives 10ms join
+    timeout on remove_stream, never blocks other streams' status_payload(), and emits zero
+    stale detections after remove + same-ID re-add."""
+    backend = FakeBackend()
+    backend.script = [{"f": 1}]
     sup = _MiniSupervisor(
-        FakeBackend(),
+        backend,
         [
             {"stream_id": "cam-01", "source": "rtsp://x/1"},
             {"stream_id": "cam-02", "source": "rtsp://x/2"},
@@ -527,41 +531,47 @@ def test_r2_major3_publish_barrier_blocks_stale_worker_after_remove_and_readd(mo
 
     monkeypatch.setattr(sup, "health", gated_health)
 
-    # Run old_worker's publish callback on a background thread so it blocks inside health().
-    old_result: list[bool] = []
+    try:
+        # Start the real worker thread so it opens, reads 1 frame, infers, and blocks in health().
+        old_worker.start()
+        assert entered_health.wait(timeout=2.0)
+        assert old_worker.thread is not None and old_worker.thread.is_alive()
 
-    def old_pub():
-        old_result.append(
-            sup._publish_detections(
-                "cam-01",
-                {"frame_id": 99, "detections": [], "coordinate_space": "frame_norm"},
-                worker=old_worker,
-            )
+        # While old_worker is blocked in health(), status_payload() for other streams completes
+        # immediately (bounded by an explicit 0.2s event, never waiting for health's 3s fallback).
+        status_done = threading.Event()
+        status_box: list[dict] = []
+
+        def read_status():
+            status_box.append(sup.status_payload(online=True))
+            status_done.set()
+
+        st_thread = threading.Thread(target=read_status, daemon=True)
+        st_thread.start()
+        assert status_done.wait(timeout=0.2), "status_payload() was blocked by stuck worker"
+        assert any(s["stream_id"] == "cam-02" for s in status_box[0]["streams"])
+
+        # Remove cam-01 with a 10ms join timeout: real thread is STILL alive when remove returns!
+        orig_stop = old_worker.stop
+        monkeypatch.setattr(old_worker, "stop", lambda join_timeout=0.01: orig_stop(join_timeout=0.01))
+        sup._cmd_remove_stream("cam-01")
+        assert old_worker.thread.is_alive()
+
+        # Register a new worker with the same stream_id, then release old_worker's health().
+        new_worker = sup._create_worker({"stream_id": "cam-01", "source": "rtsp://x/new"})
+        release_health.set()
+        old_worker.thread.join(timeout=2.0)
+
+        assert not old_worker.thread.is_alive()
+        assert old_worker.published == 0
+        assert sup.worker("cam-01") is new_worker
+        assert not any(
+            t_name.endswith("/detections/cam-01")
+            for t_name, _msg in sup.client.published
         )
-
-    t = threading.Thread(target=old_pub, daemon=True)
-    t.start()
-    assert entered_health.wait(timeout=2.0)
-
-    # While old_worker is blocked in health(), status_payload() for other streams stays unblocked!
-    status_snapshot = sup.status_payload(online=True)
-    assert any(s["stream_id"] == "cam-02" for s in status_snapshot["streams"])
-
-    # Remove cam-01 (shrink join to 10ms) and immediately re-add cam-01 with a new worker.
-    orig_stop = old_worker.stop
-    monkeypatch.setattr(old_worker, "stop", lambda join_timeout=0.01: orig_stop(join_timeout=0.01))
-    sup._cmd_remove_stream("cam-01")
-    new_worker = sup._create_worker({"stream_id": "cam-01", "source": "rtsp://x/new"})
-
-    # Release old_worker: it must NOT publish frame_id=99 after removal/re-add!
-    release_health.set()
-    t.join(timeout=2.0)
-    assert old_result == [False]
-    assert sup.worker("cam-01") is new_worker
-    assert not any(
-        t_name.endswith("/detections/cam-01") and msg.get("frame_id") == 99
-        for t_name, msg in sup.client.published
-    )
+    finally:
+        release_health.set()
+        sup.stop_streams()
 
 
 def test_r2_minor1_shutdown_replays_cached_acks_and_refuses_new_requests():

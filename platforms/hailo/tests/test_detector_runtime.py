@@ -1124,14 +1124,14 @@ def test_m2_real_inference_error_is_not_swallowed_when_not_stopped(monkeypatch, 
 # ---------------- M3: shared-same-value ffmpeg env guard + bounded queue
 
 
-def test_m3_same_option_opens_concurrently_and_conflicting_option_bounds_queue(monkeypatch, tmp_path):
-    """M3: slow TCP open never blocks fast TCP add_stream; conflicting UDP respects budget & env."""
+def test_m3_single_holder_open_queue_timeout_cancel_and_env_restore(monkeypatch, tmp_path):
+    """M3 / R3 Major 1: single-holder FIFO guard bounds queued add_stream, honors cancel, restores env."""
     monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 0.35)
     monkeypatch.delenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", raising=False)
 
     slow_entered = threading.Event()
     slow_release = threading.Event()
-    udp_opened_count = {"n": 0}
+    queued_opened_count = {"n": 0}
     non_rtsp_seen_env: list[str | None] = []
 
     class CustomCapFactory(FakeCaptureFactory):
@@ -1141,8 +1141,8 @@ def test_m3_same_option_opens_concurrently_and_conflicting_option_bounds_queue(m
                 slow_release.wait(timeout=3.0)
             if "boom" in source:
                 raise OSError("simulated VideoCapture constructor failure")
-            if "udp-cam" in source:
-                udp_opened_count["n"] += 1
+            if "queued-cam" in source:
+                queued_opened_count["n"] += 1
             if not source.startswith("rtsp://"):
                 non_rtsp_seen_env.append(os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"))
             return super().__call__(source, api, params)
@@ -1157,57 +1157,53 @@ def test_m3_same_option_opens_concurrently_and_conflicting_option_bounds_queue(m
     monkeypatch.setattr(backend_mod.cv2, "VideoCapture", caps)
 
     try:
-        # 1) Start slow-tcp; it blocks inside VideoCapture holding TCP env.
+        # 1) Start slow-tcp; it blocks inside VideoCapture holding the single-holder open guard.
         det.start_streams()
         assert slow_entered.wait(timeout=2.0)
 
-        # 2) Same-option dynamic add_stream (TCP) MUST succeed concurrently while slow-tcp is blocked!
-        ack_fast = det.handle_control(
+        # 2) Queued dynamic add_stream MUST fail with explicit queue timeout within OPEN_TIMEOUT_S,
+        # never enter VideoCapture, and never publish late detections!
+        t0 = time.monotonic()
+        ack_queued = det.handle_control(
             {
                 "schema": "sensecraft.command/1",
-                "timestamp": 10,
-                "request_id": "req-fast-tcp",
+                "timestamp": 11,
+                "request_id": "req-queued",
                 "device_id": det.cfg.device_id,
                 "command": "add_stream",
                 "params": {
-                    "stream_id": "fast-tcp",
-                    "source": "rtsp://127.0.0.1:8554/cam-01",
+                    "stream_id": "queued-cam",
+                    "source": "rtsp://127.0.0.1:8554/queued-cam",
                     "rtsp_transport": "tcp",
                 },
             }
         )
-        assert ack_fast is not None and ack_fast["ok"] is True
-        assert "fast-tcp" in det.stream_ids()
+        elapsed = time.monotonic() - t0
+        assert ack_queued is not None and ack_queued["ok"] is False
+        assert "queue timeout" in ack_queued["error"]
+        assert elapsed < 0.5, f"expected fast refusal without 5s join, took {elapsed:.2f}s"
+        assert "queued-cam" not in det.stream_ids()
 
-        # 3) Conflicting-option dynamic add_stream (UDP) MUST time out cleanly without opening or publishing!
-        ack_udp = det.handle_control(
-            {
-                "schema": "sensecraft.command/1",
-                "timestamp": 11,
-                "request_id": "req-conflict-udp",
-                "device_id": det.cfg.device_id,
-                "command": "add_stream",
-                "params": {
-                    "stream_id": "udp-cam",
-                    "source": "rtsp://127.0.0.1:8554/udp-cam",
-                    "rtsp_transport": "udp",
-                },
-            }
-        )
-        assert ack_udp is not None and ack_udp["ok"] is False
-        assert "queue timeout" in ack_udp["error"] or "conflicting ffmpeg" in ack_udp["error"]
-        assert "udp-cam" not in det.stream_ids()
+        # 3) Explicit cancel while waiting in queue aborts immediately without calling VideoCapture.
+        from esk_core import StreamConfig
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with pytest.raises(backend_mod.OpenCancelledError):
+            det.backend.open(
+                StreamConfig(stream_id="c", source="rtsp://127.0.0.1:8554/queued-cam"),
+                cancel_event=cancel_ev,
+                queue_timeout_s=2.0,
+            )
 
-        # Release slow-tcp and confirm udp-cam never opened or published late.
+        # Release slow-tcp and confirm queued-cam never opened or published late.
         slow_release.set()
         time.sleep(0.15)
-        assert udp_opened_count["n"] == 0
-        assert not any(t.endswith("/detections/udp-cam") for t, _m in client.json_messages())
+        assert queued_opened_count["n"] == 0
+        assert not any(t.endswith("/detections/queued-cam") for t, _m in client.json_messages())
 
         # 4) Constructor exception + initial unset env leaves OPENCV_FFMPEG_CAPTURE_OPTIONS unset.
         det.stop_streams()
         assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
-        from esk_core import StreamConfig
         with pytest.raises(OSError, match="simulated VideoCapture constructor failure"):
             det.backend.open(StreamConfig(stream_id="err", source="rtsp://127.0.0.1:8554/boom"))
         assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
@@ -1358,67 +1354,126 @@ def test_m4_cleanup_chain_on_connect_start_and_offline_publish_errors(monkeypatc
         _http_request(port_c, "GET", "/healthz")
 
 
-# ---------------- R2 Major 2: real OpenCV loopback RTSP timeout trimming
+# ---------------- R3 Major 1: 3-stream real OpenCV loopback under Hub 8s window
 
 
-def test_r2_major2_real_opencv_loopback_rtsp_trims_open_timeout_and_rejects_cleanly(
+def test_r3_major1_three_stream_real_opencv_loopback_ack_under_hub_timeout(
     monkeypatch, tmp_path
 ):
-    """Real cv2.VideoCapture against a hanging loopback RTSP listener honors trimmed budget."""
+    """Reproduces Codex R3's exact 2-blocking + 3rd dynamic add_stream loopback experiment
+    with real cv2.VideoCapture and default OPEN_TIMEOUT_S=8.0: 3rd stream fails fast (<8.0s)
+    with explicit queue-timeout reason, never opens, never publishes, and blockers exit cleanly."""
     import socket
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    port = srv.getsockname()[1]
-    srv.listen(4)
-    accepted: list[socket.socket] = []
+    from esk_core import StreamConfig
 
-    def accept_and_hang():
+    # Two hanging loopback listeners for blockers, plus one separate listener for stream 3
+    # to prove stream 3 NEVER even connects once its queue budget expires.
+    srv_hang = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_hang.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_hang.bind(("127.0.0.1", 0))
+    hang_port = srv_hang.getsockname()[1]
+    srv_hang.listen(8)
+
+    srv_third = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_third.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_third.bind(("127.0.0.1", 0))
+    third_port = srv_third.getsockname()[1]
+    srv_third.listen(4)
+
+    accepted: list[socket.socket] = []
+    first_connected = threading.Event()
+    third_connections = {"n": 0}
+
+    def accept_hang():
         while True:
             try:
-                conn, _ = srv.accept()
+                conn, _ = srv_hang.accept()
+                accepted.append(conn)
+                first_connected.set()
+            except OSError:
+                break
+
+    def accept_third():
+        while True:
+            try:
+                conn, _ = srv_third.accept()
+                third_connections["n"] += 1
                 accepted.append(conn)
             except OSError:
                 break
 
-    accepter = threading.Thread(target=accept_and_hang, daemon=True)
-    accepter.start()
+    threading.Thread(target=accept_hang, daemon=True).start()
+    threading.Thread(target=accept_third, daemon=True).start()
 
-    # Keep real cv2.VideoCapture (override only model & MQTT doubles).
     det, _model, client, _fake_caps = _build_detector(
         monkeypatch, tmp_path, streams=[], preview_enabled=False
     )
+    # Restore real cv2.VideoCapture while keeping default OPEN_TIMEOUT_S = 8.0 and
+    # RTSP_TIMEOUT_MS = 5000 completely unmodified!
     monkeypatch.undo()
-    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 0.4)
+
+    blockers: list[threading.Thread] = []
+    blocker_cancel = threading.Event()
+
+    def run_blocker(name: str):
+        try:
+            cap = det.backend.open(
+                StreamConfig(stream_id=name, source=f"rtsp://127.0.0.1:{hang_port}/{name}"),
+                cancel_event=blocker_cancel,
+            )
+            det.backend.close(cap)
+        except Exception:
+            pass
+
     try:
+        # Start blocker 1, wait until OpenCV actually connects to loopback.
+        t1 = threading.Thread(target=run_blocker, args=("blk-1",), daemon=True)
+        t1.start()
+        blockers.append(t1)
+        assert first_connected.wait(timeout=3.0)
+
+        # 100ms later start blocker 2 (queues FIFO behind blk-1).
+        time.sleep(0.1)
+        t2 = threading.Thread(target=run_blocker, args=("blk-2",), daemon=True)
+        t2.start()
+        blockers.append(t2)
+
+        # 100ms later issue dynamic add_stream for stream 3 with unmodified OPEN_TIMEOUT_S=8.0.
+        time.sleep(0.1)
         t0 = time.monotonic()
         ack = det.handle_control(
             {
                 "schema": "sensecraft.command/1",
                 "timestamp": 50,
-                "request_id": "req-loopback-hang",
+                "request_id": "req-3rd-loopback",
                 "device_id": det.cfg.device_id,
                 "command": "add_stream",
                 "params": {
-                    "stream_id": "hang-cam",
-                    "source": f"rtsp://127.0.0.1:{port}/hang",
+                    "stream_id": "cam-3",
+                    "source": f"rtsp://127.0.0.1:{third_port}/cam-3",
                     "rtsp_transport": "tcp",
                 },
             }
         )
         elapsed = time.monotonic() - t0
         assert ack is not None and ack["ok"] is False
-        # Trimmed CAP_PROP_OPEN_TIMEOUT_MSEC (~400ms) aborts far below the 5.0s default!
-        assert elapsed < 2.5, f"expected trimmed open timeout, took {elapsed:.2f}s"
-        assert "hang-cam" not in det.stream_ids()
-        assert not any(t.endswith("/detections/hang-cam") for t, _ in client.json_messages())
+        assert elapsed < 7.8, f"ACK exceeded Hub 8s window: {elapsed:.2f}s"
+        assert "queue timeout" in ack["error"]
+        assert "cam-3" not in det.stream_ids()
+        assert third_connections["n"] == 0
+        assert not any(t.endswith("/detections/cam-3") for t, _ in client.json_messages())
     finally:
-        det.stop_streams()
-        det.backend.close_model()
-        srv.close()
+        blocker_cancel.set()
+        srv_hang.close()
+        srv_third.close()
         for c in accepted:
             try:
                 c.close()
             except OSError:
                 pass
+        for t in blockers:
+            t.join(timeout=6.0)
+        assert all(not t.is_alive() for t in blockers)
+        det.stop_streams()
+        det.backend.close_model()
