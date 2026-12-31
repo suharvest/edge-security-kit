@@ -25,6 +25,8 @@ import json
 import logging
 import threading
 import time
+import urllib.parse
+from contextlib import contextmanager
 from typing import Any
 
 from .control import CommandError, ControlHandler
@@ -44,6 +46,10 @@ class StreamSupervisor:
     def init_streams(self) -> None:
         self._workers: dict[str, StreamWorker] = {}
         self._workers_lock = threading.Lock()
+        self._shutting_down = False
+        self._state_cond = threading.Condition()
+        self._active_controls = 0
+        self._active_online_publishes = 0
         self.control = ControlHandler(
             self.cfg.device_id,
             set_threshold=self._cmd_set_threshold,
@@ -52,6 +58,43 @@ class StreamSupervisor:
         )
         for entry in self.cfg.stream_configs():
             self._create_worker(entry)
+
+    # -- shutdown gate ---------------------------------------------------
+    def is_shutting_down(self) -> bool:
+        with self._state_cond:
+            return self._shutting_down
+
+    def begin_shutdown(self) -> None:
+        """Close control and online-status gates and wait for in-flight work.
+
+        Signals ``stop_event`` on all registered workers while waiting so an
+        in-flight ``add_stream`` blocked in ``wait_until_open`` or ``open``
+        aborts promptly instead of waiting out ``OPEN_TIMEOUT_S``.
+        """
+        with self._state_cond:
+            self._shutting_down = True
+            while True:
+                with self._workers_lock:
+                    pending = list(self._workers.values())
+                for worker in pending:
+                    worker.stop_event.set()
+                if self._active_controls == 0 and self._active_online_publishes == 0:
+                    return
+                self._state_cond.wait(timeout=0.05)
+
+    @contextmanager
+    def _control_gate(self):
+        with self._state_cond:
+            if self._shutting_down:
+                raise CommandError("detector is shutting down")
+            self._active_controls += 1
+        try:
+            yield
+        finally:
+            with self._state_cond:
+                self._active_controls -= 1
+                if self._active_controls == 0:
+                    self._state_cond.notify_all()
 
     # -- worker registry -------------------------------------------------
     def stream_ids(self) -> list[str]:
@@ -70,7 +113,9 @@ class StreamSupervisor:
         worker = self.worker(stream_id)
         return None if worker is None else worker.get_frame()
 
-    def _create_worker(self, entry: dict[str, Any]) -> StreamWorker:
+    def _create_worker(
+        self, entry: dict[str, Any], *, open_deadline: float | None = None
+    ) -> StreamWorker:
         known = {"stream_id", "source", "name", "rtsp_transport", "conf_threshold"}
         config = StreamConfig(
             stream_id=str(entry["stream_id"]),
@@ -80,6 +125,11 @@ class StreamSupervisor:
             conf_threshold=entry.get("conf_threshold"),
             extra={k: v for k, v in entry.items() if k not in known},
         )
+        worker_ref: list[StreamWorker] = []
+
+        def _publish(sid: str, payload: dict[str, Any]) -> bool:
+            return self._publish_detections(sid, payload, worker=worker_ref[0])
+
         worker = StreamWorker(
             config=config,
             conf_threshold=float(
@@ -88,10 +138,12 @@ class StreamSupervisor:
                 else self.cfg.conf_threshold
             ),
             backend=self.backend,
-            publish=self._publish_detections,
+            publish=_publish,
             tracker=self.make_tracker(),
             decode_primary=self.cfg.decode_primary,
         )
+        worker.open_deadline = open_deadline
+        worker_ref.append(worker)
         with self._workers_lock:
             self._workers[worker.stream_id] = worker
         return worker
@@ -120,7 +172,20 @@ class StreamSupervisor:
         return sum(w.measured_fps() for w in self.workers())
 
     # -- publish ---------------------------------------------------------
-    def _publish_detections(self, stream_id: str, payload: dict[str, Any]) -> None:
+    def _publish_detections(
+        self,
+        stream_id: str,
+        payload: dict[str, Any],
+        worker: StreamWorker | None = None,
+    ) -> bool:
+        if self.is_shutting_down():
+            return False
+        if worker is not None:
+            with self._workers_lock:
+                if self._workers.get(stream_id) is not worker:
+                    return False
+            if worker.stop_event.is_set():
+                return False
         message = {
             "schema": DETECTION_SCHEMA,
             "session_id": self.session_id,
@@ -134,6 +199,7 @@ class StreamSupervisor:
             qos=0,
             retain=False,
         )
+        return True
 
     def stream_status_entries(self) -> list[dict[str, Any]]:
         entries = []
@@ -141,11 +207,12 @@ class StreamSupervisor:
             entry = worker.status_entry()
             if self.cfg.preview_enabled and self.cfg.preview_advertise_host:
                 base = f"http://{self.cfg.preview_advertise_host}:{self.cfg.preview_port}"
-                entry["preview_url"] = f"{base}/preview/{worker.stream_id}.jpg"
+                encoded_id = urllib.parse.quote(worker.stream_id, safe="")
+                entry["preview_url"] = f"{base}/preview/{encoded_id}.jpg"
                 # The refreshing-still page served by the same server. Without
                 # it the workbench "live view" button and the video wall tile
                 # have no target and stay dead.
-                entry["live_url"] = f"{base}/live/{worker.stream_id}"
+                entry["live_url"] = f"{base}/live/{encoded_id}"
             entries.append(entry)
         return entries
 
@@ -155,66 +222,109 @@ class StreamSupervisor:
     # -- control ---------------------------------------------------------
     def handle_control(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """Apply one command and publish its ack. Returns the ack for tests."""
-        ack = self.control.handle(request, self.session_id, now_ms())
-        if ack is None:
-            return None
-        self.client.publish(self.topic_cmd_ack, json.dumps(ack), qos=1, retain=False)
-        return ack
+        with self._state_cond:
+            if self._shutting_down:
+                # Still let ControlHandler ignore unrelated traffic and refuse
+                # valid requests cleanly without mutating workers or status.
+                if request.get("schema") != "sensecraft.command/1":
+                    return None
+                if str(request.get("device_id") or "") != self.cfg.device_id:
+                    return None
+                request_id = str(request.get("request_id") or "")
+                if not request_id:
+                    return None
+                command = str(request.get("command") or "")
+                ack = {
+                    "schema": "sensecraft.ack/1",
+                    "timestamp": now_ms(),
+                    "session_id": self.session_id,
+                    "device_id": self.cfg.device_id,
+                    "request_id": request_id,
+                    "command": command if command in (
+                        "set_conf_threshold", "add_stream", "remove_stream"
+                    ) else "set_conf_threshold",
+                    "ok": False,
+                    "error": "detector is shutting down",
+                }
+                self.client.publish(
+                    self.topic_cmd_ack, json.dumps(ack), qos=1, retain=False
+                )
+                return ack
+            self._active_controls += 1
+        try:
+            ack = self.control.handle(request, self.session_id, now_ms())
+            if ack is None:
+                return None
+            self.client.publish(self.topic_cmd_ack, json.dumps(ack), qos=1, retain=False)
+            return ack
+        finally:
+            with self._state_cond:
+                self._active_controls -= 1
+                if self._active_controls == 0:
+                    self._state_cond.notify_all()
 
     def _cmd_set_threshold(self, stream_id: str, value: float) -> dict[str, Any]:
-        worker = self.worker(stream_id)
-        if worker is None:
-            raise CommandError(f"no such stream: {stream_id}")
-        # In force from the next frame: the capture loop reads the attribute
-        # each time round, so nothing is restarted or re-entered.
-        worker.conf_threshold = value
-        worker.config.conf_threshold = value
-        persisted = self._persist_streams()
-        self.publish_status()
-        return {"stream_id": stream_id, "conf_threshold": round(value, 4),
-                "persisted": persisted}
+        with self._control_gate():
+            worker = self.worker(stream_id)
+            if worker is None:
+                raise CommandError(f"no such stream: {stream_id}")
+            # In force from the next frame: the capture loop reads the attribute
+            # each time round, so nothing is restarted or re-entered.
+            worker.conf_threshold = value
+            worker.config.conf_threshold = value
+            persisted = self._persist_streams()
+            self.publish_status()
+            return {"stream_id": stream_id, "conf_threshold": round(value, 4),
+                    "persisted": persisted}
 
     def _cmd_add_stream(self, entry: dict[str, Any]) -> dict[str, Any]:
-        stream_id = entry["stream_id"]
-        if self.worker(stream_id) is not None:
-            raise CommandError(f"stream {stream_id} already exists")
-        if self.max_streams and len(self.stream_ids()) >= self.max_streams:
-            # Refusing is kinder than accepting and degrading every existing
-            # stream: the boards have a measured knee, and the operator can act
-            # on a number but not on "everything got slower".
-            raise CommandError(
-                f"this detector is configured for at most {self.max_streams} streams"
-            )
-        worker = self._create_worker(entry)
-        worker.start()
-        if not worker.wait_until_open(OPEN_TIMEOUT_S):
-            worker.stop()
-            with self._workers_lock:
-                self._workers.pop(stream_id, None)
-            raise CommandError(
-                worker.open_error
-                or f"source did not open within {OPEN_TIMEOUT_S:g}s: {entry['source']}"
-            )
-        persisted = self._persist_streams()
-        self.publish_status()
-        return {
-            "stream_id": stream_id,
-            "source": entry["source"],
-            "state": worker.state,
-            "decode": worker.decode,
-            "conf_threshold": round(worker.conf_threshold, 4),
-            "persisted": persisted,
-        }
+        with self._control_gate():
+            stream_id = entry["stream_id"]
+            if self.worker(stream_id) is not None:
+                raise CommandError(f"stream {stream_id} already exists")
+            if self.max_streams and len(self.stream_ids()) >= self.max_streams:
+                # Refusing is kinder than accepting and degrading every existing
+                # stream: the boards have a measured knee, and the operator can act
+                # on a number but not on "everything got slower".
+                raise CommandError(
+                    f"this detector is configured for at most {self.max_streams} streams"
+                )
+            deadline = time.monotonic() + OPEN_TIMEOUT_S
+            worker = self._create_worker(entry, open_deadline=deadline)
+            worker.start()
+            if not worker.wait_until_open(OPEN_TIMEOUT_S) or self.is_shutting_down():
+                worker.stop()
+                with self._workers_lock:
+                    if self._workers.get(stream_id) is worker:
+                        self._workers.pop(stream_id, None)
+                if self.is_shutting_down():
+                    raise CommandError("detector is shutting down")
+                raise CommandError(
+                    worker.open_error
+                    or f"source did not open within {OPEN_TIMEOUT_S:g}s: {entry['source']}"
+                )
+            worker.open_deadline = None
+            persisted = self._persist_streams()
+            self.publish_status()
+            return {
+                "stream_id": stream_id,
+                "source": entry["source"],
+                "state": worker.state,
+                "decode": worker.decode,
+                "conf_threshold": round(worker.conf_threshold, 4),
+                "persisted": persisted,
+            }
 
     def _cmd_remove_stream(self, stream_id: str) -> dict[str, Any]:
-        with self._workers_lock:
-            worker = self._workers.pop(stream_id, None)
-        if worker is None:
-            raise CommandError(f"no such stream: {stream_id}")
-        worker.stop()
-        persisted = self._persist_streams()
-        self.publish_status()
-        return {"stream_id": stream_id, "removed": True, "persisted": persisted}
+        with self._control_gate():
+            with self._workers_lock:
+                worker = self._workers.pop(stream_id, None)
+            if worker is None:
+                raise CommandError(f"no such stream: {stream_id}")
+            worker.stop()
+            persisted = self._persist_streams()
+            self.publish_status()
+            return {"stream_id": stream_id, "removed": True, "persisted": persisted}
 
     # -- status ----------------------------------------------------------
     def status_payload(self, online: bool = True) -> dict[str, Any]:
@@ -241,7 +351,23 @@ class StreamSupervisor:
             payload["uptime_s"] = round(time.monotonic() - self.started_at, 1)
         return payload
 
-    def publish_status(self, online: bool = True) -> dict[str, Any]:
-        payload = self.status_payload(online)
+    def publish_status(self, online: bool = True) -> dict[str, Any] | None:
+        if online:
+            with self._state_cond:
+                if self._shutting_down:
+                    return None
+                self._active_online_publishes += 1
+            try:
+                payload = self.status_payload(online=True)
+                self.client.publish(
+                    self.topic_status, json.dumps(payload), qos=1, retain=True
+                )
+                return payload
+            finally:
+                with self._state_cond:
+                    self._active_online_publishes -= 1
+                    if self._active_online_publishes == 0:
+                        self._state_cond.notify_all()
+        payload = self.status_payload(online=False)
         self.client.publish(self.topic_status, json.dumps(payload), qos=1, retain=True)
         return payload

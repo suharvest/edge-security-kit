@@ -28,6 +28,7 @@ Nothing here imports cv2, TensorRT, RKNN or HailoRT. The platform supplies a
 from __future__ import annotations
 
 import collections
+import inspect
 import logging
 import threading
 import time
@@ -68,6 +69,15 @@ class FatalSourceError(Exception):
     GStreamer plugin that is not installed deserves an immediate refusal with
     the reason. Retrying the second one forever is how a misconfigured deploy
     turns into "the tile is grey and nobody knows why".
+    """
+
+
+class BackendClosedError(RuntimeError):
+    """The shared accelerator backend was closed during shutdown.
+
+    Caught silently by :class:`StreamWorker` only when ``stop_event`` is set,
+    so a worker thread that outlived ``join(timeout)`` exits cleanly without
+    suppressing genuine inference faults during normal operation.
     """
 
 
@@ -163,9 +173,16 @@ class StreamWorker:
         self._frame_lock = threading.Lock()
         self.opened = threading.Event()
         self.open_error = ""
+        self.open_deadline: float | None = None
         self.fatal: Exception | None = None
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
+        try:
+            open_params = inspect.signature(backend.open).parameters
+        except (TypeError, ValueError):
+            open_params = {}
+        self._open_accepts_cancel = "cancel_event" in open_params
+        self._open_accepts_queue_timeout = "queue_timeout_s" in open_params
 
     # -- lifecycle -------------------------------------------------------
     @property
@@ -186,19 +203,21 @@ class StreamWorker:
         self.state = "stopped"
 
     def wait_until_open(self, timeout_s: float = OPEN_TIMEOUT_S) -> bool:
-        """True once the stream has produced a frame. Early on a fatal failure.
+        """True once the stream has produced a frame. Early on fatal, cancel or exit.
 
-        Waiting the full timeout on a missing decoder plugin would make every
-        misconfigured add_stream take the maximum time to say the same thing.
+        Waiting the full timeout on a missing decoder plugin or during shutdown
+        would make every misconfigured add_stream or stop take the maximum time.
         """
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            if self.stop_event.is_set() or self.fatal is not None:
+                return False
             if self.opened.is_set():
                 return True
-            if self.fatal is not None:
-                return False
+            if self.thread is not None and not self.thread.is_alive():
+                return self.opened.is_set() and not self.stop_event.is_set()
             time.sleep(0.05)
-        return self.opened.is_set()
+        return self.opened.is_set() and not self.stop_event.is_set()
 
     # -- frame store -----------------------------------------------------
     def put_frame(self, frame: Any) -> None:
@@ -235,30 +254,70 @@ class StreamWorker:
             entry["name"] = self.config.name
         return entry
 
+    def _open_source(self) -> Any:
+        kwargs: dict[str, Any] = {}
+        if self._open_accepts_cancel:
+            kwargs["cancel_event"] = self.stop_event
+        if self._open_accepts_queue_timeout and self.open_deadline is not None:
+            kwargs["queue_timeout_s"] = max(0.0, self.open_deadline - time.monotonic())
+        return self.backend.open(self.config, **kwargs) if kwargs else self.backend.open(self.config)
+
     # -- capture ---------------------------------------------------------
     def _run(self) -> None:
         backoff = 1.0
         try:
             while not self.stop_event.is_set():
                 if self.source is None:
+                    if (
+                        self.open_deadline is not None
+                        and time.monotonic() >= self.open_deadline
+                    ):
+                        if not self.open_error:
+                            self.open_error = (
+                                f"open budget expired before connecting: {self.config.source}"
+                            )
+                        return
                     self.state = "reconnecting"
                     LOG.info("[%s] opening source %s", self.stream_id, self.config.source)
                     try:
-                        self.source = self.backend.open(self.config)
+                        self.source = self._open_source()
                     except FatalSourceError as exc:
                         # Not retried: no amount of waiting installs a plugin.
                         self.fatal = exc
                         self.open_error = str(exc)
                         LOG.error("[%s] %s", self.stream_id, exc)
                         return
-                    except Exception as exc:  # noqa: BLE001 - transient by assumption
+                    except TimeoutError as exc:
                         self.source = None
-                        self.open_error = f"source did not open: {exc}"
-                        LOG.warning("[%s] %s, retrying in %.1fs",
-                                    self.stream_id, self.open_error, backoff)
+                        if self.stop_event.is_set():
+                            return
+                        self.open_error = f"open queue timeout: {exc}"
+                        LOG.warning("[%s] %s", self.stream_id, self.open_error)
+                        if (
+                            self.open_deadline is not None
+                            and time.monotonic() >= self.open_deadline
+                        ):
+                            return
                         self.stop_event.wait(backoff)
                         backoff = min(backoff * 2, 15.0)
                         continue
+                    except Exception as exc:  # noqa: BLE001 - transient by assumption
+                        self.source = None
+                        if self.stop_event.is_set():
+                            return
+                        self.open_error = f"source did not open: {exc}"
+                        LOG.warning("[%s] %s, retrying in %.1fs",
+                                    self.stream_id, self.open_error, backoff)
+                        if (
+                            self.open_deadline is not None
+                            and time.monotonic() >= self.open_deadline
+                        ):
+                            return
+                        self.stop_event.wait(backoff)
+                        backoff = min(backoff * 2, 15.0)
+                        continue
+                    if self.stop_event.is_set():
+                        return
                     backoff = 1.0
                     self.open_error = ""
                     self.decode = self.backend.decode_path(self.source)
@@ -271,13 +330,19 @@ class StreamWorker:
                 try:
                     bundle = self.backend.read(self.source)
                 except SourceLost as exc:
+                    if self.stop_event.is_set():
+                        return
                     LOG.warning("[%s] source lost (%s), reopening", self.stream_id, exc)
                     self._release()
                     continue
                 except Exception as exc:  # noqa: BLE001
+                    if self.stop_event.is_set():
+                        return
                     LOG.warning("[%s] read raised %s, reopening", self.stream_id, exc)
                     self._release()
                     continue
+                if self.stop_event.is_set():
+                    return
                 if bundle is None:
                     # No frame this tick. The source is fine -- a paused 5 fps
                     # stream does this -- so do NOT tear down a working hardware
@@ -292,6 +357,14 @@ class StreamWorker:
                 # period is the documented signal that the tracker is being
                 # starved -- so inflating it disables the diagnostic.
                 captured_at = time.monotonic()
+                try:
+                    payload = self.build_payload(bundle, captured_at)
+                except BackendClosedError:
+                    if self.stop_event.is_set():
+                        return
+                    raise
+                if self.stop_event.is_set():
+                    return
                 # "Open" means producing frames, not "the pipeline was built".
                 # Measured on an RK3588 against an unreachable RTSP URL: the
                 # GStreamer pipeline constructs and reports decode=hw before the
@@ -299,22 +372,23 @@ class StreamWorker:
                 # open() is the difference between add_stream acking ok:true for
                 # a camera that does not exist and acking the refusal. The
                 # contract says ok:true means live; this is where that is true.
-                self.opened.set()
                 self.put_frame(self.backend.frame_of(bundle))
+                self.opened.set()
                 self.frame_times.append(time.monotonic())
-                self.publish(self.stream_id, self.build_payload(bundle, captured_at))
-                self.published += 1
+                if self.publish(self.stream_id, payload) is not False:
+                    self.published += 1
         finally:
             self._release()
             self.state = "stopped"
 
     def _release(self) -> None:
-        if self.source is not None:
+        source = self.source
+        if source is not None:
+            self.source = None
             try:
-                self.backend.close(self.source)
+                self.backend.close(source)
             except Exception as exc:  # noqa: BLE001 - teardown must not mask the cause
                 LOG.warning("[%s] closing the source raised %s", self.stream_id, exc)
-            self.source = None
 
     def build_payload(self, bundle: Any, captured_at: float) -> dict[str, Any]:
         detections, inference_ms, width, height = self.backend.detect(
