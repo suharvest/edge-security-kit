@@ -294,14 +294,25 @@ class StreamSupervisor:
                 )
             if self.is_shutting_down():
                 raise CommandError("detector is shutting down")
-            deadline = time.monotonic() + OPEN_TIMEOUT_S
+            # Reserve ACK/transport headroom inside the hub's OPEN_TIMEOUT_S
+            # wait window (1.0 s for the default 8.0 s budget, scaled for small
+            # test overrides) so a refusal reaches the hub before it gives up.
+            ack_headroom_s = min(1.0, OPEN_TIMEOUT_S * 0.25)
+            budget_s = max(0.0, OPEN_TIMEOUT_S - ack_headroom_s)
+            deadline = time.monotonic() + budget_s
             worker = self._create_worker(entry, open_deadline=deadline)
             worker.start()
             if not worker.wait_until_open(deadline=deadline) or self.is_shutting_down():
-                worker.stop()
+                # Revoke first-frame eligibility and drop from the registry
+                # immediately. Do NOT block for a full 5 s join on a stuck
+                # native open(): the cancelled daemon thread releases any
+                # opened handle in its own finally block once native open returns.
+                worker.cancel()
                 with self._workers_lock:
                     if self._workers.get(stream_id) is worker:
                         self._workers.pop(stream_id, None)
+                if worker.thread is not None and worker.thread.is_alive():
+                    worker.thread.join(timeout=0.05)
                 with worker._publish_lock:
                     pass
                 if self.is_shutting_down():

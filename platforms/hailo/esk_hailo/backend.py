@@ -12,6 +12,7 @@ OpenCV has no "not yet" answer), so it raises rather than returning None.
 
 from __future__ import annotations
 
+import collections
 import math
 import os
 import threading
@@ -27,16 +28,13 @@ from esk_core import BackendClosedError, SourceLost, StreamConfig
 
 from .letterbox import LetterboxCanvas, letterbox
 
-RTSP_STIMEOUT_US = 5_000_000
 RTSP_TIMEOUT_MS = 5000
-DEFAULT_QUEUE_TIMEOUT_S = RTSP_TIMEOUT_MS / 1000.0
 
-_IDLE = object()
 _UNMODIFIED = object()
 
 
 class OpenQueueTimeoutError(TimeoutError):
-    """Timed out waiting for a conflicting ``OPENCV_FFMPEG_CAPTURE_OPTIONS`` value."""
+    """Timed out waiting in the video-open queue."""
 
 
 class OpenCancelledError(RuntimeError):
@@ -44,74 +42,81 @@ class OpenCancelledError(RuntimeError):
 
 
 class _FfmpegEnvGuard:
-    """Process-wide shared-same-value guard for ``OPENCV_FFMPEG_CAPTURE_OPTIONS``.
+    """Process-wide single-holder FIFO cancellable guard around ``cv2.VideoCapture``.
 
-    Streams asking for the identical options string (the common case where all
-    RTSP cameras use ``rtsp_transport;tcp|stimeout;5000000``) enter
-    ``cv2.VideoCapture`` concurrently with zero serial queuing. Only callers
-    requesting a *different* value (e.g. mixed TCP/UDP or an uncontaminated
-    non-RTSP open) wait, bounded by ``timeout_s`` and ``cancel_event``. The
-    last holder restores the process's original environment value.
+    Default OpenCV 4.11 FFmpeg builds (without ``OPENCV_FFMPEG_IS_THREAD_SAFE``)
+    serialize ``avformat_open_input()`` under a native mutex that cannot honor
+    Python cancellation or caller deadlines. Queuing in Python under one
+    condition variable lets waiting callers abort immediately on ``cancel_event``
+    or ``deadline`` without ever entering the native constructor, computes
+    per-call timeouts from the real remaining budget once the slot is granted,
+    and guarantees exclusive ``OPENCV_FFMPEG_CAPTURE_OPTIONS`` isolation.
     """
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._active = 0
-        self._current: Any = _IDLE
-        self._saved_env: str | None = None
-        self._has_saved = False
+        self._busy = False
+        self._queue: collections.deque[object] = collections.deque()
 
     @contextmanager
     def hold(
         self,
-        desired: Any,
+        desired_factory,
         *,
-        timeout_s: float | None = DEFAULT_QUEUE_TIMEOUT_S,
+        deadline: float | None = None,
         cancel_event: threading.Event | None = None,
     ):
-        deadline = None if timeout_s is None else (time.monotonic() + timeout_s)
+        token = object()
         with self._cond:
-            while self._active > 0 and self._current != desired:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise OpenQueueTimeoutError(
-                            "timed out waiting for conflicting ffmpeg capture options"
+            self._queue.append(token)
+            try:
+                while self._busy or self._queue[0] is not token:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise OpenQueueTimeoutError(
+                                "timed out waiting in video-open queue"
+                            )
+                        wait_s = min(remaining, 0.02)
+                    else:
+                        wait_s = 0.02
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OpenCancelledError(
+                            "stream open cancelled while waiting in video-open queue"
                         )
-                    wait_s = min(remaining, 0.02)
-                else:
-                    wait_s = 0.02
+                    self._cond.wait(timeout=wait_s)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise OpenQueueTimeoutError(
+                        "timed out waiting in video-open queue"
+                    )
                 if cancel_event is not None and cancel_event.is_set():
-                    raise OpenCancelledError("stream open cancelled while waiting for ffmpeg env")
-                self._cond.wait(timeout=wait_s)
-            if deadline is not None and time.monotonic() >= deadline:
-                raise OpenQueueTimeoutError(
-                    "timed out waiting for conflicting ffmpeg capture options"
-                )
-            if cancel_event is not None and cancel_event.is_set():
-                raise OpenCancelledError("stream open cancelled")
-            if self._active == 0:
-                self._saved_env = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
-                self._has_saved = True
-                self._current = desired
-                if desired is not _UNMODIFIED:
-                    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = desired
-            self._active += 1
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._active -= 1
-                if self._active == 0:
-                    if self._has_saved:
-                        if self._saved_env is None:
-                            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-                        else:
-                            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = self._saved_env
-                    self._current = _IDLE
-                    self._saved_env = None
-                    self._has_saved = False
+                    raise OpenCancelledError("stream open cancelled")
+                self._busy = True
+            finally:
+                try:
+                    self._queue.remove(token)
+                except ValueError:
+                    pass
+                if not self._busy:
                     self._cond.notify_all()
+
+        prev_env = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+        try:
+            rem_s = None if deadline is None else (deadline - time.monotonic())
+            if rem_s is not None and rem_s <= 0:
+                raise OpenQueueTimeoutError("open budget expired before connecting")
+            desired, open_ms = desired_factory(rem_s)
+            if desired is not _UNMODIFIED:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = desired
+            yield open_ms
+        finally:
+            if prev_env is None:
+                os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+            else:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev_env
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
 
 
 _FFMPEG_ENV_GUARD = _FfmpegEnvGuard()
@@ -148,7 +153,7 @@ class HailoBackend:
         config: StreamConfig,
         *,
         cancel_event: threading.Event | None = None,
-        queue_timeout_s: float | None = DEFAULT_QUEUE_TIMEOUT_S,
+        queue_timeout_s: float | None = None,
     ) -> Any:
         if cancel_event is not None and cancel_event.is_set():
             raise OpenCancelledError("stream open cancelled")
@@ -157,29 +162,20 @@ class HailoBackend:
         )
 
         if config.source.startswith("rtsp://"):
-            # Note on OpenCV FFmpeg native serialization:
-            # Default OpenCV 4.11 builds (without OPENCV_FFMPEG_IS_THREAD_SAFE)
-            # serialize avformat_open_input() inside a global native mutex.
-            # _FFMPEG_ENV_GUARD removes Python-level queuing for identical RTSP
-            # options, while per-capture CAP_PROP_OPEN_TIMEOUT_MSEC is trimmed
-            # to the caller's remaining budget so dynamic add_stream fails fast
-            # rather than hanging for a full 5 s per queued stream.
-            desired: Any = (
-                f"rtsp_transport;{config.rtsp_transport}|stimeout;{RTSP_STIMEOUT_US}"
-            )
+            def _rtsp_options(rem_s: float | None) -> tuple[str, int]:
+                open_ms = (
+                    RTSP_TIMEOUT_MS
+                    if rem_s is None
+                    else max(100, min(RTSP_TIMEOUT_MS, math.ceil(rem_s * 1000)))
+                )
+                options = (
+                    f"rtsp_transport;{config.rtsp_transport}|stimeout;{open_ms * 1000}"
+                )
+                return options, open_ms
+
             with _FFMPEG_ENV_GUARD.hold(
-                desired, timeout_s=queue_timeout_s, cancel_event=cancel_event
-            ):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise OpenCancelledError("stream open cancelled")
-                open_ms = RTSP_TIMEOUT_MS
-                if deadline is not None:
-                    rem_s = deadline - time.monotonic()
-                    if rem_s <= 0:
-                        raise OpenQueueTimeoutError(
-                            "open budget expired before connecting"
-                        )
-                    open_ms = max(100, min(RTSP_TIMEOUT_MS, math.ceil(rem_s * 1000)))
+                _rtsp_options, deadline=deadline, cancel_event=cancel_event
+            ) as open_ms:
                 params: list[int] = []
                 if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
                     params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, open_ms])
@@ -192,10 +188,10 @@ class HailoBackend:
                 )
         else:
             with _FFMPEG_ENV_GUARD.hold(
-                _UNMODIFIED, timeout_s=queue_timeout_s, cancel_event=cancel_event
+                lambda _rem: (_UNMODIFIED, RTSP_TIMEOUT_MS),
+                deadline=deadline,
+                cancel_event=cancel_event,
             ):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise OpenCancelledError("stream open cancelled")
                 capture = cv2.VideoCapture(config.source, cv2.CAP_FFMPEG)
 
         if cancel_event is not None and cancel_event.is_set():
