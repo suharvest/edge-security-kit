@@ -17,11 +17,12 @@ from __future__ import annotations
 import html
 import json
 import threading
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import numpy as np
+
+from esk_core import decode_stream_segment, encode_stream_segment
 
 SNAPSHOT_MAX_BYTES = 200 * 1024
 LIVE_REFRESH_MS = 1000
@@ -115,7 +116,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _live_page(self, stream_id: str) -> None:
-        jpeg_path = f"/preview/{urllib.parse.quote(stream_id, safe='')}.jpg"
+        jpeg_path = f"/preview/{encode_stream_segment(stream_id)}.jpg"
         jpeg_path_js = json.dumps(jpeg_path).replace("</", "<\\/")
         body = LIVE_PAGE.format(
             stream_id_html=html.escape(stream_id, quote=True),
@@ -147,7 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._live_page(default)
             return
         if path.startswith("/live/"):
-            stream_id = urllib.parse.unquote(path[len("/live/"):])
+            stream_id = decode_stream_segment(path[len("/live/"):])
             if not stream_id or stream_id not in streams:
                 self.send_error(404, "no such stream")
                 return
@@ -156,7 +157,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/preview.jpg":
             stream_id = default
         elif path.startswith("/preview/") and path.endswith(".jpg"):
-            stream_id = urllib.parse.unquote(path[len("/preview/"):-len(".jpg")])
+            stream_id = decode_stream_segment(path[len("/preview/"):-len(".jpg")])
         else:
             self.send_error(404, "no such preview")
             return

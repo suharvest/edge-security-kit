@@ -12,6 +12,7 @@ OpenCV has no "not yet" answer), so it raises rather than returning None.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -71,18 +72,22 @@ class _FfmpegEnvGuard:
         deadline = None if timeout_s is None else (time.monotonic() + timeout_s)
         with self._cond:
             while self._active > 0 and self._current != desired:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise OpenCancelledError("stream open cancelled while waiting for ffmpeg env")
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise OpenQueueTimeoutError(
                             "timed out waiting for conflicting ffmpeg capture options"
                         )
-                    wait_s = min(remaining, 0.05)
+                    wait_s = min(remaining, 0.02)
                 else:
-                    wait_s = 0.05
+                    wait_s = 0.02
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OpenCancelledError("stream open cancelled while waiting for ffmpeg env")
                 self._cond.wait(timeout=wait_s)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise OpenQueueTimeoutError(
+                    "timed out waiting for conflicting ffmpeg capture options"
+                )
             if cancel_event is not None and cancel_event.is_set():
                 raise OpenCancelledError("stream open cancelled")
             if self._active == 0:
@@ -147,19 +152,39 @@ class HailoBackend:
     ) -> Any:
         if cancel_event is not None and cancel_event.is_set():
             raise OpenCancelledError("stream open cancelled")
+        deadline = (
+            None if queue_timeout_s is None else (time.monotonic() + queue_timeout_s)
+        )
 
         if config.source.startswith("rtsp://"):
-            params: list[int] = []
-            if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-                params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_TIMEOUT_MS])
-            if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-                params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_TIMEOUT_MS])
+            # Note on OpenCV FFmpeg native serialization:
+            # Default OpenCV 4.11 builds (without OPENCV_FFMPEG_IS_THREAD_SAFE)
+            # serialize avformat_open_input() inside a global native mutex.
+            # _FFMPEG_ENV_GUARD removes Python-level queuing for identical RTSP
+            # options, while per-capture CAP_PROP_OPEN_TIMEOUT_MSEC is trimmed
+            # to the caller's remaining budget so dynamic add_stream fails fast
+            # rather than hanging for a full 5 s per queued stream.
             desired: Any = (
                 f"rtsp_transport;{config.rtsp_transport}|stimeout;{RTSP_STIMEOUT_US}"
             )
             with _FFMPEG_ENV_GUARD.hold(
                 desired, timeout_s=queue_timeout_s, cancel_event=cancel_event
             ):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OpenCancelledError("stream open cancelled")
+                open_ms = RTSP_TIMEOUT_MS
+                if deadline is not None:
+                    rem_s = deadline - time.monotonic()
+                    if rem_s <= 0:
+                        raise OpenQueueTimeoutError(
+                            "open budget expired before connecting"
+                        )
+                    open_ms = max(100, min(RTSP_TIMEOUT_MS, math.ceil(rem_s * 1000)))
+                params: list[int] = []
+                if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+                    params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, open_ms])
+                if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+                    params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_TIMEOUT_MS])
                 capture = (
                     cv2.VideoCapture(config.source, cv2.CAP_FFMPEG, params)
                     if params
@@ -169,6 +194,8 @@ class HailoBackend:
             with _FFMPEG_ENV_GUARD.hold(
                 _UNMODIFIED, timeout_s=queue_timeout_s, cancel_event=cancel_event
             ):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OpenCancelledError("stream open cancelled")
                 capture = cv2.VideoCapture(config.source, cv2.CAP_FFMPEG)
 
         if cancel_event is not None and cancel_event.is_set():
