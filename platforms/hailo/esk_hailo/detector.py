@@ -17,7 +17,6 @@ finishes long before the next frame is ready.
 
 from __future__ import annotations
 
-import collections
 import hashlib
 import json
 import logging
@@ -67,14 +66,12 @@ class Detector(StreamSupervisor):
         self.cfg = cfg
         self.session_id = str(now_ms())
         self.started_at = time.monotonic()
-        # FFmpeg on the CPU. Not a fallback on this board -- see the module
-        # docstring -- so decode_primary is "sw" too and fallback_active is false.
-        self.decode_path = "sw"
-        self.inference_times: collections.deque[float] = collections.deque(maxlen=200)
-        self.pipeline_times: collections.deque[float] = collections.deque(maxlen=200)
         self.stop_event = threading.Event()
         self.snapshot_count = 0
         self.max_streams = cfg.max_streams
+        self._annotate_lock = threading.Lock()
+        self._want_annotate = False
+        self._annotate_candidate: tuple[np.ndarray, dict] | None = None
 
         self.model = HailoPersonDetector(
             cfg.model,
@@ -224,13 +221,54 @@ class Detector(StreamSupervisor):
     # platform, and a per-platform copy is a per-platform chance to leave a
     # stopped device advertised as running forever.
 
+    def _publish_detections(self, stream_id: str, payload: dict) -> None:
+        super()._publish_detections(stream_id, payload)
+        if self._want_annotate and payload.get("detections"):
+            with self._annotate_lock:
+                if self._want_annotate and self._annotate_candidate is None:
+                    frame = self.frame_for(stream_id)
+                    if frame is not None:
+                        message = {**payload, "health": self.health(stream_id)}
+                        self._annotate_candidate = (frame, message)
+                        self._want_annotate = False
+
+    def _flush_annotate(self, path: str) -> bool:
+        if not path:
+            return False
+        with self._annotate_lock:
+            candidate = self._annotate_candidate
+            self._annotate_candidate = None
+        if candidate is None:
+            return False
+        frame, message = candidate
+        write_annotated(frame, message, path)
+        return True
+
+    def _publish_offline_status(self, timeout_s: float = 2.0) -> dict:
+        payload = self.status_payload(online=False)
+        info = self.client.publish(
+            self.topic_status, json.dumps(payload), qos=1, retain=True
+        )
+        wait = getattr(info, "wait_for_publish", None)
+        if callable(wait):
+            try:
+                wait(timeout=timeout_s)
+            except Exception as exc:  # noqa: BLE001 - best effort on shutdown
+                LOG.warning("waiting for offline status publish raised %s", exc)
+        return payload
+
     def run(self, max_frames: int = 0, max_seconds: float = 0.0, annotate: str = "") -> int:
+        with self._annotate_lock:
+            self._annotate_candidate = None
+            self._want_annotate = bool(annotate)
+
         self.client.connect(self.cfg.mqtt_host, self.cfg.mqtt_port, self.cfg.mqtt_keepalive)
         self.client.loop_start()
         self.start_streams()
 
         deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
         last_status = time.monotonic()
+        annotated_written = False
         try:
             while not self.stop_event.is_set() and time.monotonic() < deadline:
                 self.stop_event.wait(0.1)
@@ -245,20 +283,26 @@ class Detector(StreamSupervisor):
                 if time.monotonic() - last_status >= self.cfg.status_interval_s:
                     self.publish_status()
                     last_status = time.monotonic()
+                if annotate and not annotated_written:
+                    annotated_written = self._flush_annotate(annotate)
                 if max_frames and self.published() >= max_frames:
                     break
         finally:
             self.stop_streams()
+            if annotate and not annotated_written:
+                try:
+                    self._flush_annotate(annotate)
+                except Exception as exc:  # noqa: BLE001 - never skip teardown
+                    LOG.warning("writing annotated frame to %s failed: %s", annotate, exc)
             # online=False: a clean exit means the LWT is discarded, so this
             # retained payload is the last word.
-            self.publish_status(online=False)
+            self._publish_offline_status(timeout_s=2.0)
             self.client.disconnect()
             self.client.loop_stop()
-            close = getattr(self.model, "close", None)
-            if callable(close):
-                close()
+            self.backend.close_model()
             if self.preview_server is not None:
                 self.preview_server.shutdown()
+                self.preview_server.server_close()
         published = self.published()
         inf = sorted(t for w in self.workers() for t in w.inference_times)
         LOG.info(
