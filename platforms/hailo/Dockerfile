@@ -71,7 +71,7 @@ FROM debian:${DEBIAN_TAG}
 
 # Stamped into the image metadata; override with --build-arg VERSION=<tag> so the
 # label always matches the tag actually pushed.
-ARG VERSION=0.2.0
+ARG VERSION=0.2.1
 LABEL org.opencontainers.image.title="edge-security-detector-hailo" \
       org.opencontainers.image.description="Hailo-8 / 8L person detector for edge-security-kit on Raspberry Pi 5: RTSP in over FFmpeg software decode, sensecraft.detection/1 over MQTT out, with a JPEG preview endpoint. HailoRT and libhailort are mounted from the board, not bundled." \
       org.opencontainers.image.version="${VERSION}" \
@@ -93,7 +93,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH=/opt/venv/bin:$PATH \
     VIRTUAL_ENV=/opt/venv \
-    XDG_CACHE_HOME=/tmp
+    XDG_CACHE_HOME=/tmp \
+    ESK_APP_VERSION=${VERSION}
 
 WORKDIR /app
 
@@ -123,7 +124,7 @@ RUN cd /app/models \
 # it is board-supplied — so that constraint does not reach the resolver here
 # and has to be restated in pyproject.toml. This line fails the build rather
 # than shipping an image that deploys cleanly and cannot infer.
-RUN python3 -c "import numpy, cv2, yaml, paho.mqtt.client; \
+RUN python3 -c "import numpy, cv2, yaml, paho.mqtt.client, esk_hailo.detector, esk_hailo.preview, esk_core; \
     assert numpy.__version__.split('.')[0] == '1', \
         'numpy %s: _pyhailort needs the 1.x ABI, see pyproject.toml' % numpy.__version__; \
     print('numpy', numpy.__version__, '| cv2', cv2.__version__)"

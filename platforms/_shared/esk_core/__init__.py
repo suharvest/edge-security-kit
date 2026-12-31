@@ -24,14 +24,16 @@ container each platform package bootstraps it in its own ``__init__``; see
 from .control import ACK_SCHEMA, CommandError, ControlHandler
 from .config_streams import persist_streams, stream_configs
 from .streams import (
-    OPEN_TIMEOUT_S, FatalSourceError, SourceLost, StreamBackend, StreamConfig,
-    StreamWorker, detection_items,
+    OPEN_TIMEOUT_S, BackendClosedError, FatalSourceError, SourceLost,
+    StreamBackend, StreamConfig, StreamWorker, decode_stream_segment,
+    detection_items, encode_stream_segment,
 )
 from .supervisor import StreamSupervisor
 
 __all__ = [
     "ACK_SCHEMA", "CommandError", "ControlHandler",
-    "OPEN_TIMEOUT_S", "FatalSourceError", "SourceLost", "StreamBackend",
-    "StreamConfig", "StreamWorker", "detection_items",
+    "OPEN_TIMEOUT_S", "BackendClosedError", "FatalSourceError", "SourceLost",
+    "StreamBackend", "StreamConfig", "StreamWorker", "decode_stream_segment",
+    "detection_items", "encode_stream_segment",
     "StreamSupervisor", "persist_streams", "stream_configs",
 ]

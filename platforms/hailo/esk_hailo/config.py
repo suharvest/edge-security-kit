@@ -67,7 +67,9 @@ class Config:
     # wrong URL is worse than an absent one.
     preview_advertise_host: str = ""
 
-    app_version: str = "0.1.0"
+    app_version: str = field(
+        default_factory=lambda: os.environ.get("ESK_APP_VERSION", "0.2.1")
+    )
 
     #: Where this config was loaded from. Runtime changes are written back here
     #: so a threshold moved from the console survives a restart; None means the

@@ -319,3 +319,314 @@ def test_open_means_producing_frames_not_pipeline_built():
     w.start()
     assert w.wait_until_open(1.5) is False
     w.stop()
+
+
+# -- supervisor R2 regression tests (M1/M2/M3/Minor1) ------------------------
+
+import http.client
+import importlib
+import json
+import re
+import threading
+import urllib.parse
+
+from esk_core import StreamSupervisor
+
+
+class _SupervisorClient:
+    def __init__(self):
+        self.published: list[tuple[str, dict]] = []
+        self._lock = threading.Lock()
+
+    def publish(self, topic: str, payload: str, qos: int = 0, retain: bool = False):
+        with self._lock:
+            self.published.append((topic, json.loads(payload)))
+
+
+class _SupervisorCfg:
+    device_id = "dev-01"
+    rtsp_transport = "tcp"
+    conf_threshold = 0.35
+    decode_primary = "sw"
+    preview_enabled = True
+    preview_advertise_host = "127.0.0.1"
+    preview_port = 8099
+    app_version = "0.2.1"
+
+    def __init__(self, streams):
+        self._streams = list(streams)
+
+    def stream_configs(self):
+        return [dict(s) for s in self._streams]
+
+    def persist_streams(self, streams):
+        self._streams = list(streams)
+        return True
+
+
+class _MiniSupervisor(StreamSupervisor):
+    def __init__(self, backend, streams):
+        self.cfg = _SupervisorCfg(streams)
+        self.backend = backend
+        self.client = _SupervisorClient()
+        self.session_id = "s-1"
+        self.started_at = time.monotonic()
+        self.model_id = "yolov8n@000000000000"
+        self.max_streams = 0
+        self.topic_base = "sensecraft/security/dev-01"
+        self.topic_status = f"{self.topic_base}/status"
+        self.topic_cmd_ack = f"{self.topic_base}/cmd/ack"
+        self.init_streams()
+
+    def make_tracker(self):
+        return FakeTracker()
+
+    def health(self, stream_id=None):
+        return {
+            "fps": round(self.measured_fps(stream_id), 2),
+            "decode": "sw",
+            "backend": "fake",
+            "fallback_active": False,
+        }
+
+
+def test_r2_major1_three_platform_preview_url_pixel_roundtrip():
+    """Major 1: supervisor URL encoding matches Hailo, RKNN, and Jetson preview decoding."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+
+    platforms_root = Path(__file__).resolve().parents[2]
+    for sub in ("hailo", "rknn", "jetson"):
+        p = str(platforms_root / sub)
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    cases = [
+        ("cam+1", 40),
+        ("cam%2B1", 210),
+        ("cam?x=1", 120),
+        ("摄像头-1", 175),
+    ]
+
+    for pkg in ("esk_hailo", "esk_rknn", "esk_jetson"):
+        preview_mod = importlib.import_module(f"{pkg}.preview")
+        sup = _MiniSupervisor(
+            FakeBackend(),
+            [{"stream_id": sid, "source": f"rtsp://x/{i}"} for i, (sid, _) in enumerate(cases)],
+        )
+        for sid, gray in cases:
+            sup.worker(sid).put_frame(np.full((64, 64, 3), gray, dtype=np.uint8))
+
+        srv = preview_mod.start_preview_server(sup.frame_for, sup.stream_ids, "127.0.0.1", 0)
+        port = srv.server_address[1]
+        sup.cfg.preview_port = port
+        try:
+            entries = {e["stream_id"]: e for e in sup.stream_status_entries()}
+            for sid, expected_gray in cases:
+                # 1) Advertised preview_url returns exact stream pixel intensity.
+                p_url = urllib.parse.urlsplit(entries[sid]["preview_url"])
+                req = p_url.path + (f"?{p_url.query}" if p_url.query else "")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", req)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                finally:
+                    conn.close()
+                assert resp.status == 200, (pkg, sid, req)
+                img = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+                assert img is not None
+                assert abs(float(img.mean()) - expected_gray) < 5.0, (pkg, sid, img.mean(), expected_gray)
+
+                # 2) Advertised live_url returns valid CSS (no 100%%) and its embedded jpegPath fetches exact stream.
+                l_url = urllib.parse.urlsplit(entries[sid]["live_url"])
+                l_req = l_url.path + (f"?{l_url.query}" if l_url.query else "")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", l_req)
+                    l_resp = conn.getresponse()
+                    html_text = l_resp.read().decode("utf-8")
+                finally:
+                    conn.close()
+                assert l_resp.status == 200, (pkg, sid, l_req)
+                assert "100%%" not in html_text and "height:100%" in html_text
+                m = re.search(r"var jpegPath = (\"[^\"]+\");", html_text)
+                assert m is not None, (pkg, sid, html_text)
+                embedded_path = json.loads(m.group(1))
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", embedded_path)
+                    e_resp = conn.getresponse()
+                    e_body = e_resp.read()
+                finally:
+                    conn.close()
+                assert e_resp.status == 200, (pkg, sid, embedded_path)
+                e_img = cv2.imdecode(np.frombuffer(e_body, dtype=np.uint8), cv2.IMREAD_COLOR)
+                assert e_img is not None
+                assert abs(float(e_img.mean()) - expected_gray) < 5.0, (pkg, sid, e_img.mean(), expected_gray)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_r2_major2_late_first_frame_past_deadline_is_rejected_and_never_published(monkeypatch):
+    """Major 2: single absolute deadline rejects a late first frame (12ms budget vs 28ms read)."""
+    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 0.015)
+
+    class SlowFirstBackend(FakeBackend):
+        def read(self, source):
+            time.sleep(0.04)
+            return {"f": 1}
+
+    sup = _MiniSupervisor(SlowFirstBackend(), [])
+    with pytest.raises(CommandError):
+        sup._cmd_add_stream({"stream_id": "late", "source": "rtsp://x/late"})
+    time.sleep(0.08)
+    assert "late" not in sup.stream_ids()
+    assert not any(t.endswith("/detections/late") for t, _ in sup.client.published)
+
+    # Also verify that once admitted before deadline, open_deadline is cleared so reconnects work.
+    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 1.0)
+    fast_backend = FakeBackend()
+    fast_backend.script = [{"f": 1}, SourceLost("drop"), {"f": 2}]
+    sup2 = _MiniSupervisor(fast_backend, [])
+    try:
+        res = sup2._cmd_add_stream({"stream_id": "ok", "source": "rtsp://x/ok"})
+        assert res["stream_id"] == "ok"
+        w = sup2.worker("ok")
+        assert w is not None and w.open_deadline is None
+        deadline = time.monotonic() + 3.0
+        while w.published < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert w.published >= 2
+    finally:
+        sup2.stop_streams()
+
+
+def test_r2_major3_publish_barrier_blocks_stale_worker_after_remove_and_readd(monkeypatch):
+    """Major 3 / R3 Minor 1: real running worker blocked inside health() survives 10ms join
+    timeout on remove_stream, never blocks other streams' status_payload(), and emits zero
+    stale detections after remove + same-ID re-add."""
+    backend = FakeBackend()
+    backend.script = [{"f": 1}]
+    sup = _MiniSupervisor(
+        backend,
+        [
+            {"stream_id": "cam-01", "source": "rtsp://x/1"},
+            {"stream_id": "cam-02", "source": "rtsp://x/2"},
+        ],
+    )
+    old_worker = sup.worker("cam-01")
+    assert old_worker is not None
+
+    entered_health = threading.Event()
+    release_health = threading.Event()
+    orig_health = sup.health
+
+    def gated_health(stream_id=None):
+        if stream_id == "cam-01" and not release_health.is_set():
+            entered_health.set()
+            release_health.wait(timeout=3.0)
+        return orig_health(stream_id)
+
+    monkeypatch.setattr(sup, "health", gated_health)
+
+    try:
+        # Start the real worker thread so it opens, reads 1 frame, infers, and blocks in health().
+        old_worker.start()
+        assert entered_health.wait(timeout=2.0)
+        assert old_worker.thread is not None and old_worker.thread.is_alive()
+
+        # While old_worker is blocked in health(), status_payload() for other streams completes
+        # immediately (bounded by an explicit 0.2s event, never waiting for health's 3s fallback).
+        status_done = threading.Event()
+        status_box: list[dict] = []
+
+        def read_status():
+            status_box.append(sup.status_payload(online=True))
+            status_done.set()
+
+        st_thread = threading.Thread(target=read_status, daemon=True)
+        st_thread.start()
+        assert status_done.wait(timeout=0.2), "status_payload() was blocked by stuck worker"
+        assert any(s["stream_id"] == "cam-02" for s in status_box[0]["streams"])
+
+        # Remove cam-01 with a 10ms join timeout: real thread is STILL alive when remove returns!
+        orig_stop = old_worker.stop
+        monkeypatch.setattr(old_worker, "stop", lambda join_timeout=0.01: orig_stop(join_timeout=0.01))
+        sup._cmd_remove_stream("cam-01")
+        assert old_worker.thread.is_alive()
+
+        # Register a new worker with the same stream_id, then release old_worker's health().
+        new_worker = sup._create_worker({"stream_id": "cam-01", "source": "rtsp://x/new"})
+        release_health.set()
+        old_worker.thread.join(timeout=2.0)
+
+        assert not old_worker.thread.is_alive()
+        assert old_worker.published == 0
+        assert sup.worker("cam-01") is new_worker
+        assert not any(
+            t_name.endswith("/detections/cam-01")
+            for t_name, _msg in sup.client.published
+        )
+    finally:
+        release_health.set()
+        sup.stop_streams()
+
+
+def test_r2_minor1_shutdown_replays_cached_acks_and_refuses_new_requests():
+    """Minor 1: begin_shutdown replays completed succeeded/failed request_ids via ControlHandler."""
+    sup = _MiniSupervisor(
+        FakeBackend(),
+        [{"stream_id": "cam-01", "source": "rtsp://x/1"}],
+    )
+    req_ok = {
+        "schema": "sensecraft.command/1",
+        "timestamp": 1,
+        "request_id": "req-ok",
+        "device_id": "dev-01",
+        "command": "set_conf_threshold",
+        "params": {"stream_id": "cam-01", "conf_threshold": 0.7},
+    }
+    req_fail = {
+        "schema": "sensecraft.command/1",
+        "timestamp": 2,
+        "request_id": "req-fail",
+        "device_id": "dev-01",
+        "command": "set_conf_threshold",
+        "params": {"stream_id": "missing", "conf_threshold": 0.7},
+    }
+    first_ok = sup.handle_control(req_ok)
+    first_fail = sup.handle_control(req_fail)
+    assert first_ok is not None and first_ok["ok"] is True and first_ok["applied"]["conf_threshold"] == 0.7
+    assert first_fail is not None and first_fail["ok"] is False and "no such stream" in first_fail["error"]
+
+    status_count_before = sum(1 for t, _ in sup.client.published if t.endswith("/status"))
+    sup.begin_shutdown()
+
+    # Replaying both completed request_ids preserves their historical verdicts.
+    replay_ok = sup.handle_control(req_ok)
+    replay_fail = sup.handle_control(req_fail)
+    assert replay_ok is not None and replay_ok["ok"] is True and replay_ok["applied"]["conf_threshold"] == 0.7
+    assert replay_fail is not None and replay_fail["ok"] is False and "no such stream" in replay_fail["error"]
+
+    # Brand-new request is refused by _control_gate without mutating state.
+    req_new = {
+        "schema": "sensecraft.command/1",
+        "timestamp": 3,
+        "request_id": "req-new",
+        "device_id": "dev-01",
+        "command": "set_conf_threshold",
+        "params": {"stream_id": "cam-01", "conf_threshold": 0.2},
+    }
+    ack_new = sup.handle_control(req_new)
+    assert ack_new is not None and ack_new["ok"] is False and "shutting down" in ack_new["error"]
+    assert sup.worker("cam-01").conf_threshold == pytest.approx(0.7)
+
+    # Unrelated traffic is ignored.
+    assert sup.handle_control({"schema": "other/1", "device_id": "dev-01", "request_id": "x"}) is None
+    assert sup.handle_control({"schema": "sensecraft.command/1", "device_id": "other-dev", "request_id": "x"}) is None
+
+    # No extra online status message was published during shutdown.
+    status_count_after = sum(1 for t, _ in sup.client.published if t.endswith("/status"))
+    assert status_count_after == status_count_before

@@ -23,10 +23,14 @@ unaffected, and the snapshot is a real frame rather than a re-render.
 
 from __future__ import annotations
 
+import html
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
+
+from esk_core import decode_stream_segment, encode_stream_segment
 
 SNAPSHOT_MAX_BYTES = 200 * 1024
 LIVE_REFRESH_MS = 1000
@@ -34,23 +38,24 @@ LIVE_REFRESH_MS = 1000
 LIVE_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{stream_id} · live</title>
+<title>{stream_id_html} · live</title>
 <style>
- html,body{{margin:0;height:100%%;background:#111;color:#ddd;
+ html,body{{margin:0;height:100%;background:#111;color:#ddd;
    font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
  header{{padding:.5rem .75rem;display:flex;gap:.75rem;align-items:center}}
  code{{color:#7fd}}
  #wrap{{display:flex;align-items:center;justify-content:center;
-   height:calc(100%% - 2.5rem)}}
- img{{max-width:100%%;max-height:100%%;object-fit:contain;background:#000}}
+   height:calc(100% - 2.5rem)}}
+ img{{max-width:100%;max-height:100%;object-fit:contain;background:#000}}
  #err{{color:#f88}}
 </style></head>
 <body>
-<header><b>{stream_id}</b><span>refreshing every {refresh_ms} ms</span>
-<code>{jpeg_path}</code><span id="err"></span></header>
+<header><b>{stream_id_html}</b><span>refreshing every {refresh_ms} ms</span>
+<code>{jpeg_path_html}</code><span id="err"></span></header>
 <div id="wrap"><img id="f" alt="live frame"></div>
 <script>
  var img = document.getElementById('f'), err = document.getElementById('err');
+ var jpegPath = {jpeg_path_js};
  var busy = false;
  function tick() {{
    if (busy) return;
@@ -58,7 +63,7 @@ LIVE_PAGE = """<!doctype html>
    var next = new Image();
    next.onload = function () {{ busy = false; err.textContent = ''; img.src = next.src; }};
    next.onerror = function () {{ busy = false; err.textContent = 'frame unavailable'; }};
-   next.src = '{jpeg_path}?t=' + Date.now();
+   next.src = jpegPath + '?t=' + Date.now();
  }}
  tick();
  setInterval(tick, {refresh_ms});
@@ -142,9 +147,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _live_page(self, stream_id: str) -> None:
-        jpeg_path = f"/preview/{stream_id}.jpg"
+        jpeg_path = f"/preview/{encode_stream_segment(stream_id)}.jpg"
+        jpeg_path_js = json.dumps(jpeg_path).replace("</", "<\\/")
         body = LIVE_PAGE.format(
-            stream_id=stream_id, jpeg_path=jpeg_path, refresh_ms=LIVE_REFRESH_MS
+            stream_id_html=html.escape(stream_id, quote=True),
+            jpeg_path_html=html.escape(jpeg_path, quote=True),
+            jpeg_path_js=jpeg_path_js,
+            refresh_ms=LIVE_REFRESH_MS,
         ).encode("utf-8")
         self.send_response(200)
         self._cors()
@@ -154,19 +163,21 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        import json
-
         path = self.path.split("?", 1)[0]
+        if path == "/healthz":
+            self._json(b'{"ok":true}')
+            return
         streams = self.stream_ids()
         default = streams[0] if streams else ""
         if path in ("/", "/live"):
             self._live_page(default)
             return
         if path.startswith("/live/"):
-            self._live_page(path[len("/live/"):])
-            return
-        if path == "/healthz":
-            self._json(b'{"ok":true}')
+            stream_id = decode_stream_segment(path[len("/live/"):])
+            if not stream_id or stream_id not in streams:
+                self.send_error(404, "no such stream")
+                return
+            self._live_page(stream_id)
             return
         if path == "/debug/decode":
             # Objective, queryable evidence of which decoder is live: the
@@ -192,13 +203,13 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/preview.jpg":
             stream_id = default
         elif path.startswith("/preview/") and path.endswith(".jpg"):
-            stream_id = path[len("/preview/"):-len(".jpg")]
+            stream_id = decode_stream_segment(path[len("/preview/"):-len(".jpg")])
         else:
             self.send_error(404, "no such preview")
             return
         frame = self.lookup(stream_id)
         if frame is None and stream_id not in streams:
-            self.send_error(404, f"no such stream: {stream_id}")
+            self.send_error(404, "no such stream")
             return
         if frame is None:
             self.send_error(503, "no frame decoded yet")
