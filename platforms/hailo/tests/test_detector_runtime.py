@@ -1356,3 +1356,69 @@ def test_m4_cleanup_chain_on_connect_start_and_offline_publish_errors(monkeypatc
     assert model_c.close_count == 1
     with pytest.raises(OSError):
         _http_request(port_c, "GET", "/healthz")
+
+
+# ---------------- R2 Major 2: real OpenCV loopback RTSP timeout trimming
+
+
+def test_r2_major2_real_opencv_loopback_rtsp_trims_open_timeout_and_rejects_cleanly(
+    monkeypatch, tmp_path
+):
+    """Real cv2.VideoCapture against a hanging loopback RTSP listener honors trimmed budget."""
+    import socket
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(4)
+    accepted: list[socket.socket] = []
+
+    def accept_and_hang():
+        while True:
+            try:
+                conn, _ = srv.accept()
+                accepted.append(conn)
+            except OSError:
+                break
+
+    accepter = threading.Thread(target=accept_and_hang, daemon=True)
+    accepter.start()
+
+    # Keep real cv2.VideoCapture (override only model & MQTT doubles).
+    det, _model, client, _fake_caps = _build_detector(
+        monkeypatch, tmp_path, streams=[], preview_enabled=False
+    )
+    monkeypatch.undo()
+    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 0.4)
+    try:
+        t0 = time.monotonic()
+        ack = det.handle_control(
+            {
+                "schema": "sensecraft.command/1",
+                "timestamp": 50,
+                "request_id": "req-loopback-hang",
+                "device_id": det.cfg.device_id,
+                "command": "add_stream",
+                "params": {
+                    "stream_id": "hang-cam",
+                    "source": f"rtsp://127.0.0.1:{port}/hang",
+                    "rtsp_transport": "tcp",
+                },
+            }
+        )
+        elapsed = time.monotonic() - t0
+        assert ack is not None and ack["ok"] is False
+        # Trimmed CAP_PROP_OPEN_TIMEOUT_MSEC (~400ms) aborts far below the 5.0s default!
+        assert elapsed < 2.5, f"expected trimmed open timeout, took {elapsed:.2f}s"
+        assert "hang-cam" not in det.stream_ids()
+        assert not any(t.endswith("/detections/hang-cam") for t, _ in client.json_messages())
+    finally:
+        det.stop_streams()
+        det.backend.close_model()
+        srv.close()
+        for c in accepted:
+            try:
+                c.close()
+            except OSError:
+                pass
