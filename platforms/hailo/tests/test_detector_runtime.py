@@ -20,10 +20,12 @@ from __future__ import annotations
 import http.client
 import inspect
 import json
+import logging
 import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,10 +36,12 @@ import jsonschema
 import numpy as np
 import pytest
 
+from esk_core import BackendClosedError
 from esk_hailo import backend as backend_mod
 from esk_hailo import detector as detector_mod
 from esk_hailo.config import Config
 from esk_hailo.hailo_yolo import Detection
+from esk_hailo.letterbox import frame_norm_to_pixels
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT.parents[1] / "contracts" / "mqtt-detection.schema.json"
@@ -48,13 +52,17 @@ SCHEMA = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
 class FakePublishInfo:
-    def __init__(self, record: dict[str, Any]) -> None:
+    def __init__(self, record: dict[str, Any], *, published: bool = True) -> None:
         self.record = record
+        self._published = published
         self.wait_calls: list[float | None] = []
 
     def wait_for_publish(self, timeout: float | None = None) -> None:
         self.wait_calls.append(timeout)
         self.record["waited_timeout"] = timeout
+
+    def is_published(self) -> bool:
+        return self._published
 
 
 class FakeMqttClient:
@@ -70,6 +78,10 @@ class FakeMqttClient:
         self.disconnected_after_wait = False
         self.loop_started = False
         self.loop_stopped = False
+        self.loop_stopped_after_wait = False
+        self.confirm_publish = True
+        self.connect_error: Exception | None = None
+        self.offline_publish_error: Exception | None = None
         self.on_connect = None
         self.on_message = None
         self._lock = threading.Lock()
@@ -86,6 +98,8 @@ class FakeMqttClient:
         }
 
     def connect(self, host: str, port: int, keepalive: int = 60) -> int:
+        if self.connect_error is not None:
+            raise self.connect_error
         self.connected = True
         self.host = host
         self.port = port
@@ -97,7 +111,16 @@ class FakeMqttClient:
             self.on_connect(self, None, {}, 0)
 
     def loop_stop(self) -> None:
-        self.loop_stopped = True
+        with self._lock:
+            self.loop_stopped = True
+            offline_msgs = [
+                m for m in self.published
+                if m["topic"].endswith("/status")
+                and isinstance(m["payload"], bytes | str)
+                and json.loads(m["payload"]).get("online") is False
+            ]
+            if offline_msgs and offline_msgs[-1].get("waited_timeout") is not None:
+                self.loop_stopped_after_wait = True
 
     def disconnect(self) -> None:
         with self._lock:
@@ -117,6 +140,13 @@ class FakeMqttClient:
         return (0, len(self.subscriptions))
 
     def publish(self, topic: str, payload: Any, qos: int = 0, retain: bool = False) -> FakePublishInfo:
+        if (
+            self.offline_publish_error is not None
+            and topic.endswith("/status")
+            and isinstance(payload, str)
+            and json.loads(payload).get("online") is False
+        ):
+            raise self.offline_publish_error
         record = {
             "topic": topic,
             "payload": payload,
@@ -126,7 +156,7 @@ class FakeMqttClient:
         }
         with self._lock:
             self.published.append(record)
-        return FakePublishInfo(record)
+        return FakePublishInfo(record, published=self.confirm_publish)
 
     def deliver(self, topic: str, payload: dict[str, Any]) -> None:
         @dataclass
@@ -262,6 +292,7 @@ class _FakeCapture:
         self._opened = opened
         self._bgr = bgr
         self.released = False
+        self.release_count = 0
         self._n = 0
 
     def set(self, prop: int, value: float) -> bool:
@@ -280,6 +311,7 @@ class _FakeCapture:
 
     def release(self) -> None:
         self.released = True
+        self.release_count += 1
 
 
 # ----------------------------------------------------------------- fixture
@@ -503,12 +535,18 @@ def test_preview_http_routes_cors_404_and_xss_escaping(monkeypatch, tmp_path):
         code, _h, _b = _http_request(port, "GET", "/preview/unknown.jpg")
         assert code == 404
 
-        # /live and /live/<valid>
+        # /live and /live/<valid> + m2 CSS single-% assertions
         for route in ("/", "/live", "/live/cam-01"):
             code, headers, body = _http_request(port, "GET", route)
             assert code == 200, route
             assert "text/html" in headers["content-type"]
-            assert b"cam-01" in body
+            text = body.decode("utf-8")
+            assert "cam-01" in text
+            assert "height:100%" in text
+            assert "calc(100% - 2.5rem)" in text
+            assert "max-width:100%" in text
+            assert "max-height:100%" in text
+            assert "100%%" not in text
 
         # /live/<unknown> -> 404
         code, _h, _b = _http_request(port, "GET", "/live/unknown")
@@ -736,11 +774,20 @@ def test_concurrency_per_thread_canvas_env_restore_and_locked_shutdown(monkeypat
     assert rgb_by_thread["stream-cam-01"] == {(220, 40, 20)}
     assert rgb_by_thread["stream-cam-02"] == {(20, 40, 220)}
 
-    # open() passed rtsp_transport + stimeout and restored the prior environment variable.
+    # open() passed rtsp_transport + stimeout + cv2 timeout params and restored env.
     assert os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == "sentinel;keepme"
     env_by_src = {r["source"]: r["env"] for r in caps.open_records}
+    params_by_src = {r["source"]: r["params"] for r in caps.open_records}
     assert env_by_src["rtsp://127.0.0.1:8554/cam-01"] == "rtsp_transport;tcp|stimeout;5000000"
     assert env_by_src["rtsp://127.0.0.1:8554/cam-02"] == "rtsp_transport;udp|stimeout;5000000"
+    for src in ("rtsp://127.0.0.1:8554/cam-01", "rtsp://127.0.0.1:8554/cam-02"):
+        p = params_by_src[src]
+        assert p is not None
+        pairs = dict(zip(p[::2], p[1::2]))
+        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+            assert pairs[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC] == backend_mod.RTSP_TIMEOUT_MS
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            assert pairs[cv2.CAP_PROP_READ_TIMEOUT_MSEC] == backend_mod.RTSP_TIMEOUT_MS
 
     # Shutdown closed model under backend.lock, idempotently, and blocks post-close detect().
     assert model.closed is True
@@ -754,12 +801,14 @@ def test_concurrency_per_thread_canvas_env_restore_and_locked_shutdown(monkeypat
         canvas=np.zeros((640, 640, 3), dtype=np.uint8),
         transform=None,
     )
-    with pytest.raises(RuntimeError, match="closed"):
+    with pytest.raises(BackendClosedError, match="closed"):
         det.backend.detect(dummy_bundle, 0.35)
 
-    # Offline status published and waited before disconnect.
+    # Offline status published and waited before disconnect and loop_stop.
     assert client.disconnected is True
     assert client.disconnected_after_wait is True
+    assert client.loop_stopped is True
+    assert client.loop_stopped_after_wait is True
 
     # Preview socket is closed (server_close() called).
     with pytest.raises(OSError):
@@ -781,13 +830,16 @@ def test_opt_reuse_canvas_false_fallback_path(monkeypatch, tmp_path):
 # ----------------------------------------- 7. --annotate E2E
 
 
-def test_annotate_writes_valid_evidence_jpeg(monkeypatch, tmp_path):
+def test_annotate_writes_valid_evidence_jpeg_with_pixels_and_box(monkeypatch, tmp_path):
     thread_errors: list[BaseException] = []
     orig_hook = threading.excepthook
     threading.excepthook = lambda args: thread_errors.append(args.exc_value)
     try:
         det, _model, _client, _caps = _build_detector(
-            monkeypatch, tmp_path, preview_enabled=False
+            monkeypatch,
+            tmp_path,
+            streams=[{"stream_id": "cam-02", "source": "rtsp://127.0.0.1:8554/cam-02"}],
+            preview_enabled=False,
         )
         out_jpg = tmp_path / "annotated.jpg"
         published = det.run(max_frames=4, max_seconds=5.0, annotate=str(out_jpg))
@@ -797,5 +849,510 @@ def test_annotate_writes_valid_evidence_jpeg(monkeypatch, tmp_path):
         img = cv2.imdecode(np.frombuffer(out_jpg.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
         assert img is not None
         assert img.shape == (720, 1280, 3)
+
+        # cam-02 background is solid blue BGR=(220, 40, 20); corner stays blue.
+        corner = img[10, 10]
+        assert int(corner[0]) > 190 and int(corner[2]) < 50
+
+        # Expected box for Detection(box=[0.2, 0.25, 0.4, 0.75]) -> bbox [0.3, 0.5, 0.2, 0.5].
+        x1, y1, x2, y2 = frame_norm_to_pixels([0.3, 0.5, 0.2, 0.5], 1280, 720)
+        # Green rectangle (0, 220, 0) drawn on the top edge of the box.
+        edge_patch = img[max(0, y1 - 2) : y1 + 3, (x1 + x2) // 2 - 5 : (x1 + x2) // 2 + 5]
+        assert int(edge_patch[:, :, 1].max()) > 180
+        assert int(edge_patch[:, :, 0].min()) < 60
     finally:
         threading.excepthook = orig_hook
+
+
+# ---------------- M1: shutdown gate vs concurrent add_stream / reconnect
+
+
+def test_m1_shutdown_gate_blocks_inflight_add_stream_and_reconnect(monkeypatch, tmp_path):
+    """M1: in-flight add_stream & reconnect cannot overwrite retained status back to online=true."""
+    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 2.0)
+    det, _model, client, _caps = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-01"}],
+        preview_enabled=False,
+    )
+
+    entered_open = threading.Event()
+    release_open = threading.Event()
+    orig_open = det.backend.open
+
+    def gated_open(config, **kwargs):
+        if config.stream_id == "cam-new":
+            entered_open.set()
+            release_open.wait(timeout=2.0)
+        return orig_open(config, **kwargs)
+
+    monkeypatch.setattr(det.backend, "open", gated_open)
+
+    # Start detector in background thread so we can overlap in-flight add_stream + shutdown.
+    run_done = threading.Event()
+    run_errors: list[BaseException] = []
+
+    def run_det():
+        try:
+            det.run(max_seconds=5.0)
+        except BaseException as exc:
+            run_errors.append(exc)
+        finally:
+            run_done.set()
+
+    runner = threading.Thread(target=run_det, daemon=True)
+    runner.start()
+    assert _wait_until(lambda: det.published() >= 1)
+
+    # Launch concurrent in-flight add_stream that blocks inside open().
+    add_ack: list[Any] = []
+
+    def do_add():
+        add_ack.append(
+            det.handle_control(
+                {
+                    "schema": "sensecraft.command/1",
+                    "timestamp": 1,
+                    "request_id": "req-race-add",
+                    "device_id": det.cfg.device_id,
+                    "command": "add_stream",
+                    "params": {
+                        "stream_id": "cam-new",
+                        "source": "rtsp://127.0.0.1:8554/cam-03",
+                    },
+                }
+            )
+        )
+
+    adder = threading.Thread(target=do_add, daemon=True)
+    adder.start()
+    assert entered_open.wait(timeout=2.0)
+
+    # Trigger shutdown while add_stream is in-flight, and fire a concurrent reconnect.
+    det.stop_event.set()
+    assert _wait_until(lambda: det.is_shutting_down(), timeout=2.0)
+    det._on_connect(client, None, {}, 0)  # reconnect callback during shutdown
+    release_open.set()
+
+    adder.join(timeout=3.0)
+    runner.join(timeout=5.0)
+    assert run_done.is_set() and not run_errors
+    assert add_ack and add_ack[0]["ok"] is False
+
+    # Direct _cmd_add_stream after shutdown must also be rejected (never leaks a thread).
+    from esk_core import CommandError
+    with pytest.raises(CommandError, match="shutting down"):
+        det._cmd_add_stream({"stream_id": "cam-late", "source": "rtsp://127.0.0.1:8554/cam-03"})
+
+    # Retained status sequence must end strictly with online=False (never true -> false -> true).
+    statuses = [msg["online"] for _t, msg in client.json_messages("/status")]
+    assert statuses[0] is True
+    assert statuses[-1] is False
+    # Once False appeared, True must never appear after it.
+    first_false = statuses.index(False)
+    assert all(s is False for s in statuses[first_false:])
+
+    # No leaked live worker threads.
+    for w in det.workers():
+        assert w.stop_event.is_set()
+        assert w.thread is None or not w.thread.is_alive()
+    assert "cam-new" not in det.stream_ids()
+    assert "cam-late" not in det.stream_ids()
+
+
+def test_m1_offline_status_unconfirmed_puback_logs_warning(monkeypatch, tmp_path, caplog):
+    det, _model, client, _caps = _build_detector(monkeypatch, tmp_path, preview_enabled=False)
+    client.confirm_publish = False
+    with caplog.at_level(logging.WARNING, logger="esk.hailo"):
+        det.run(max_frames=2, max_seconds=5.0)
+    assert any("PUBACK was not confirmed" in r.getMessage() for r in caplog.records)
+    assert client.loop_stopped_after_wait is True
+
+
+# ---------------- M2: cancel safety, quiet closed-model exit & same-ID re-add
+
+
+def test_m2_cancelled_slow_read_exits_quietly_and_releases_once(monkeypatch, tmp_path):
+    """M2: blocked read() released after stop(0.01) + close_model() raises zero thread exceptions."""
+    thread_errors: list[BaseException] = []
+    orig_hook = threading.excepthook
+    threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+
+    det, model, client, _caps = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-01"}],
+        preview_enabled=False,
+    )
+    entered_read = threading.Event()
+    release_read = threading.Event()
+    held_sources: list[_FakeCapture] = []
+    orig_open = det.backend.open
+
+    def tracking_open(config, **kwargs):
+        cap = orig_open(config, **kwargs)
+        held_sources.append(cap)
+        orig_read = cap.read
+
+        def blocking_read():
+            entered_read.set()
+            release_read.wait(timeout=3.0)
+            return orig_read()
+
+        cap.read = blocking_read
+        return cap
+
+    monkeypatch.setattr(det.backend, "open", tracking_open)
+
+    try:
+        worker = det.worker("cam-01")
+        assert worker is not None
+        worker.start()
+        assert entered_read.wait(timeout=2.0)
+
+        worker.stop(join_timeout=0.01)
+        det.backend.close_model()
+        release_read.set()
+        assert worker.thread is not None
+        worker.thread.join(timeout=2.0)
+
+        assert not worker.thread.is_alive()
+        assert not thread_errors, f"unexpected uncaught thread errors: {thread_errors}"
+        assert len(model.calls) == 0
+        assert client.json_messages() == []
+        assert len(held_sources) == 1
+        assert held_sources[0].release_count == 1
+    finally:
+        threading.excepthook = orig_hook
+        det.backend.close_model()
+
+
+def test_m2_queued_detect_and_same_id_readd_prevents_stale_publish(monkeypatch, tmp_path):
+    """M2: removed worker finishing a queued detect must not publish into a re-added stream."""
+    thread_errors: list[BaseException] = []
+    orig_hook = threading.excepthook
+    threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+
+    det, model, client, _caps = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-01"}],
+        preview_enabled=False,
+    )
+    entered_detect = threading.Event()
+    release_detect = threading.Event()
+    orig_detect = model.detect
+    blocked_once = {"done": False}
+
+    def slow_first_detect(rgb_canvas, tf, conf_threshold=None):
+        if not blocked_once["done"]:
+            blocked_once["done"] = True
+            entered_detect.set()
+            release_detect.wait(timeout=3.0)
+        return orig_detect(rgb_canvas, tf, conf_threshold=conf_threshold)
+
+    monkeypatch.setattr(model, "detect", slow_first_detect)
+
+    try:
+        old_worker = det.worker("cam-01")
+        assert old_worker is not None
+        old_worker.start()
+        assert entered_detect.wait(timeout=2.0)
+
+        # Remove cam-01 without waiting for slow_first_detect (simulate join timeout),
+        # then immediately re-add cam-01 with a different source color (cam-03 green).
+        with det._workers_lock:
+            det._workers.pop("cam-01")
+        old_worker.stop(join_timeout=0.01)
+
+        new_worker = det._create_worker(
+            {"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-03"}
+        )
+        # Release old worker BEFORE starting new worker: old worker must publish nothing.
+        release_detect.set()
+        assert old_worker.thread is not None
+        old_worker.thread.join(timeout=2.0)
+
+        det_msgs_before_new = [
+            m for t, m in client.json_messages() if t.endswith("/detections/cam-01")
+        ]
+        assert det_msgs_before_new == []
+        assert old_worker.published == 0
+        assert not thread_errors
+
+        # Direct stale callback invocation against new_worker must also be dropped.
+        assert det._publish_detections("cam-01", {"frame_id": 99, "detections": []}, worker=old_worker) is False
+        assert new_worker.published == 0
+    finally:
+        det.stop_streams()
+        det.backend.close_model()
+        threading.excepthook = orig_hook
+
+
+def test_m2_real_inference_error_is_not_swallowed_when_not_stopped(monkeypatch, tmp_path):
+    """M2: non-shutdown inference faults must surface rather than exit silently."""
+    thread_errors: list[BaseException] = []
+    orig_hook = threading.excepthook
+    threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+    det, model, _client, _caps = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-01"}],
+        preview_enabled=False,
+    )
+
+    def broken_detect(*_a, **_kw):
+        raise ValueError("simulated NPU fault")
+
+    monkeypatch.setattr(model, "detect", broken_detect)
+    try:
+        worker = det.worker("cam-01")
+        assert worker is not None
+        worker.start()
+        assert worker.thread is not None
+        worker.thread.join(timeout=2.0)
+        assert len(thread_errors) == 1
+        assert isinstance(thread_errors[0], ValueError)
+        assert "simulated NPU fault" in str(thread_errors[0])
+    finally:
+        det.stop_streams()
+        det.backend.close_model()
+        threading.excepthook = orig_hook
+
+
+# ---------------- M3: shared-same-value ffmpeg env guard + bounded queue
+
+
+def test_m3_same_option_opens_concurrently_and_conflicting_option_bounds_queue(monkeypatch, tmp_path):
+    """M3: slow TCP open never blocks fast TCP add_stream; conflicting UDP respects budget & env."""
+    monkeypatch.setattr("esk_core.supervisor.OPEN_TIMEOUT_S", 0.35)
+    monkeypatch.delenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", raising=False)
+
+    slow_entered = threading.Event()
+    slow_release = threading.Event()
+    udp_opened_count = {"n": 0}
+    non_rtsp_seen_env: list[str | None] = []
+
+    class CustomCapFactory(FakeCaptureFactory):
+        def __call__(self, source: str, api: int = 0, params: list[int] | None = None):
+            if "slow-tcp" in source:
+                slow_entered.set()
+                slow_release.wait(timeout=3.0)
+            if "boom" in source:
+                raise OSError("simulated VideoCapture constructor failure")
+            if "udp-cam" in source:
+                udp_opened_count["n"] += 1
+            if not source.startswith("rtsp://"):
+                non_rtsp_seen_env.append(os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"))
+            return super().__call__(source, api, params)
+
+    det, _model, client, _orig_caps = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "slow-tcp", "source": "rtsp://127.0.0.1:8554/slow-tcp", "rtsp_transport": "tcp"}],
+        preview_enabled=False,
+    )
+    caps = CustomCapFactory()
+    monkeypatch.setattr(backend_mod.cv2, "VideoCapture", caps)
+
+    try:
+        # 1) Start slow-tcp; it blocks inside VideoCapture holding TCP env.
+        det.start_streams()
+        assert slow_entered.wait(timeout=2.0)
+
+        # 2) Same-option dynamic add_stream (TCP) MUST succeed concurrently while slow-tcp is blocked!
+        ack_fast = det.handle_control(
+            {
+                "schema": "sensecraft.command/1",
+                "timestamp": 10,
+                "request_id": "req-fast-tcp",
+                "device_id": det.cfg.device_id,
+                "command": "add_stream",
+                "params": {
+                    "stream_id": "fast-tcp",
+                    "source": "rtsp://127.0.0.1:8554/cam-01",
+                    "rtsp_transport": "tcp",
+                },
+            }
+        )
+        assert ack_fast is not None and ack_fast["ok"] is True
+        assert "fast-tcp" in det.stream_ids()
+
+        # 3) Conflicting-option dynamic add_stream (UDP) MUST time out cleanly without opening or publishing!
+        ack_udp = det.handle_control(
+            {
+                "schema": "sensecraft.command/1",
+                "timestamp": 11,
+                "request_id": "req-conflict-udp",
+                "device_id": det.cfg.device_id,
+                "command": "add_stream",
+                "params": {
+                    "stream_id": "udp-cam",
+                    "source": "rtsp://127.0.0.1:8554/udp-cam",
+                    "rtsp_transport": "udp",
+                },
+            }
+        )
+        assert ack_udp is not None and ack_udp["ok"] is False
+        assert "queue timeout" in ack_udp["error"] or "conflicting ffmpeg" in ack_udp["error"]
+        assert "udp-cam" not in det.stream_ids()
+
+        # Release slow-tcp and confirm udp-cam never opened or published late.
+        slow_release.set()
+        time.sleep(0.15)
+        assert udp_opened_count["n"] == 0
+        assert not any(t.endswith("/detections/udp-cam") for t, _m in client.json_messages())
+
+        # 4) Constructor exception + initial unset env leaves OPENCV_FFMPEG_CAPTURE_OPTIONS unset.
+        det.stop_streams()
+        assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
+        from esk_core import StreamConfig
+        with pytest.raises(OSError, match="simulated VideoCapture constructor failure"):
+            det.backend.open(StreamConfig(stream_id="err", source="rtsp://127.0.0.1:8554/boom"))
+        assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
+
+        # 5) Non-RTSP open sees uncontaminated env.
+        cap = det.backend.open(StreamConfig(stream_id="file", source="/tmp/sample.mp4"))
+        cap.release()
+        assert non_rtsp_seen_env == [None]
+        assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
+    finally:
+        slow_release.set()
+        det.stop_streams()
+        det.backend.close_model()
+
+
+# ---------------- m1: annotate write failure & zero detections
+
+
+def test_m1_annotate_write_failure_and_zero_detections_log_warnings(monkeypatch, tmp_path, caplog):
+    # Case A: unwritable / nonexistent parent directory returns False, does not crash run().
+    det_a, _m_a, _c_a, _caps_a = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[{"stream_id": "cam-01", "source": "rtsp://127.0.0.1:8554/cam-01"}],
+        preview_enabled=False,
+    )
+    bad_path = tmp_path / "no_such_dir" / "annotated.jpg"
+    with caplog.at_level(logging.WARNING, logger="esk.hailo"):
+        published = det_a.run(max_frames=3, max_seconds=5.0, annotate=str(bad_path))
+    assert published >= 3
+    assert not bad_path.exists()
+    assert any("write failed" in r.getMessage() or "failed to write" in r.getMessage() for r in caplog.records)
+
+    # Case B: zero detections across run logs explicit warning and creates no file.
+    caplog.clear()
+    det_b, _m_b, _c_b, _caps_b = _build_detector(
+        monkeypatch,
+        tmp_path,
+        streams=[
+            {
+                "stream_id": "cam-01",
+                "source": "rtsp://127.0.0.1:8554/cam-01",
+                "conf_threshold": 0.99,  # > FakeHailoModel's 0.85 -> zero detections
+            }
+        ],
+        preview_enabled=False,
+    )
+    zero_path = tmp_path / "zero_det.jpg"
+    with caplog.at_level(logging.WARNING, logger="esk.hailo"):
+        published_b = det_b.run(max_frames=3, max_seconds=5.0, annotate=str(zero_path))
+    assert published_b >= 3
+    assert not zero_path.exists()
+    assert any("no detections observed" in r.getMessage() for r in caplog.records)
+
+
+# ---------------- m3: special stream_id URL encoding roundtrip
+
+
+def test_m3_status_urls_roundtrip_special_stream_ids(monkeypatch, tmp_path):
+    """m3: status preview_url/live_url encode % and ? symmetrically with preview handler."""
+    streams = [
+        {"stream_id": "cam%20A", "source": "rtsp://127.0.0.1:8554/cam-01"},  # red BGR=(20,40,220)
+        {"stream_id": "cam A", "source": "rtsp://127.0.0.1:8554/cam-03"},    # green BGR=(40,220,40)
+        {"stream_id": "cam?x=1", "source": "rtsp://127.0.0.1:8554/cam-02"},  # blue BGR=(220,40,20)
+    ]
+    det, _model, _client, _caps = _build_detector(monkeypatch, tmp_path, streams=streams)
+    assert det.preview_server is not None
+    port = det.preview_server.server_address[1]
+    det.cfg.preview_port = port
+    try:
+        det.start_streams()
+        assert _wait_until(
+            lambda: all(det.frame_for(s["stream_id"]) is not None for s in streams)
+        )
+        status = det.status_payload(online=True)
+        by_id = {e["stream_id"]: e for e in status["streams"]}
+
+        expected_channel = {
+            "cam%20A": 2,  # red dominant in BGR
+            "cam A": 1,    # green dominant in BGR
+            "cam?x=1": 0,  # blue dominant in BGR
+        }
+        for sid, dom_ch in expected_channel.items():
+            parsed_preview = urllib.parse.urlsplit(by_id[sid]["preview_url"])
+            req_path = parsed_preview.path + (f"?{parsed_preview.query}" if parsed_preview.query else "")
+            code, _h, body = _http_request(port, "GET", req_path)
+            assert code == 200, (sid, by_id[sid]["preview_url"])
+            img = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+            assert img is not None
+            mean_bgr = img.mean(axis=(0, 1))
+            assert int(np.argmax(mean_bgr)) == dom_ch, (sid, mean_bgr)
+
+            parsed_live = urllib.parse.urlsplit(by_id[sid]["live_url"])
+            live_path = parsed_live.path + (f"?{parsed_live.query}" if parsed_live.query else "")
+            code, _h, _body = _http_request(port, "GET", live_path)
+            assert code == 200, (sid, by_id[sid]["live_url"])
+    finally:
+        det.stop_streams()
+        det.backend.close_model()
+        det.preview_server.shutdown()
+        det.preview_server.server_close()
+
+
+# ---------------- m4: complete exception cleanup chain
+
+
+def test_m4_cleanup_chain_on_connect_start_and_offline_publish_errors(monkeypatch, tmp_path):
+    # Sub-case A: connect() raises -> model still closed once, preview socket closed, error propagates.
+    det_a, model_a, client_a, _caps_a = _build_detector(monkeypatch, tmp_path)
+    port_a = det_a.preview_server.server_address[1]
+    client_a.connect_error = ConnectionError("broker refused")
+    with pytest.raises(ConnectionError, match="broker refused"):
+        det_a.run(max_seconds=2.0)
+    assert model_a.close_count == 1
+    with pytest.raises(OSError):
+        _http_request(port_a, "GET", "/healthz")
+
+    # Sub-case B: start_streams() fails partway -> started worker stopped, model closed, socket closed.
+    det_b, model_b, client_b, _caps_b = _build_detector(monkeypatch, tmp_path)
+    port_b = det_b.preview_server.server_address[1]
+    workers_b = det_b.workers()
+    assert len(workers_b) == 2
+
+    def failing_start():
+        workers_b[0].start()
+        raise RuntimeError("boom on second worker")
+
+    monkeypatch.setattr(det_b, "start_streams", failing_start)
+    with pytest.raises(RuntimeError, match="boom on second worker"):
+        det_b.run(max_seconds=2.0)
+    assert workers_b[0].stop_event.is_set()
+    assert workers_b[0].thread is None or not workers_b[0].thread.is_alive()
+    assert client_b.disconnected is True
+    assert client_b.loop_stopped is True
+    assert model_b.close_count == 1
+    with pytest.raises(OSError):
+        _http_request(port_b, "GET", "/healthz")
+
+    # Sub-case C: offline publish raises -> disconnect, loop_stop, model.close, socket close still run.
+    det_c, model_c, client_c, _caps_c = _build_detector(monkeypatch, tmp_path)
+    port_c = det_c.preview_server.server_address[1]
+    client_c.offline_publish_error = RuntimeError("broker gone")
+    det_c.run(max_frames=2, max_seconds=5.0)
+    assert client_c.disconnected is True
+    assert client_c.loop_stopped is True
+    assert model_c.close_count == 1
+    with pytest.raises(OSError):
+        _http_request(port_c, "GET", "/healthz")
