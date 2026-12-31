@@ -31,13 +31,13 @@ LIVE_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{stream_id_html} · live</title>
 <style>
- html,body{{margin:0;height:100%%;background:#111;color:#ddd;
+ html,body{{margin:0;height:100%;background:#111;color:#ddd;
    font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
  header{{padding:.5rem .75rem;display:flex;gap:.75rem;align-items:center}}
  code{{color:#7fd}}
  #wrap{{display:flex;align-items:center;justify-content:center;
-   height:calc(100%% - 2.5rem)}}
- img{{max-width:100%%;max-height:100%%;object-fit:contain;background:#000}}
+   height:calc(100% - 2.5rem)}}
+ img{{max-width:100%;max-height:100%;object-fit:contain;background:#000}}
  #err{{color:#f88}}
 </style></head>
 <body>

@@ -147,6 +147,9 @@ class Detector(StreamSupervisor):
         if rc != 0:
             LOG.error("mqtt connect failed rc=%s", rc)
             return
+        if self.is_shutting_down():
+            LOG.info("mqtt connected during shutdown, skipping online status")
+            return
         LOG.info("mqtt connected, subscribing %s and %s",
                  self.topic_cmd_snapshot, self.topic_cmd_control)
         client.subscribe(self.topic_cmd_snapshot, qos=1)
@@ -221,28 +224,42 @@ class Detector(StreamSupervisor):
     # platform, and a per-platform copy is a per-platform chance to leave a
     # stopped device advertised as running forever.
 
-    def _publish_detections(self, stream_id: str, payload: dict) -> None:
-        super()._publish_detections(stream_id, payload)
+    def _publish_detections(
+        self, stream_id: str, payload: dict, worker=None
+    ) -> bool:
+        published = super()._publish_detections(stream_id, payload, worker=worker)
+        if not published:
+            return False
         if self._want_annotate and payload.get("detections"):
             with self._annotate_lock:
                 if self._want_annotate and self._annotate_candidate is None:
-                    frame = self.frame_for(stream_id)
+                    frame = (
+                        worker.get_frame()
+                        if worker is not None
+                        else self.frame_for(stream_id)
+                    )
                     if frame is not None:
                         message = {**payload, "health": self.health(stream_id)}
                         self._annotate_candidate = (frame, message)
                         self._want_annotate = False
+        return True
 
-    def _flush_annotate(self, path: str) -> bool:
+    def _flush_annotate(self, path: str) -> tuple[bool, bool]:
+        """Attempt to write the captured candidate. Returns ``(attempted, written)``."""
         if not path:
-            return False
+            return False, False
         with self._annotate_lock:
             candidate = self._annotate_candidate
             self._annotate_candidate = None
         if candidate is None:
-            return False
+            return False, False
         frame, message = candidate
-        write_annotated(frame, message, path)
-        return True
+        try:
+            ok = write_annotated(frame, message, path)
+        except Exception as exc:  # noqa: BLE001 - never abort run/teardown on evidence IO
+            LOG.warning("writing annotated frame to %s failed: %s", path, exc)
+            return True, False
+        return True, bool(ok)
 
     def _publish_offline_status(self, timeout_s: float = 2.0) -> dict:
         payload = self.status_payload(online=False)
@@ -255,6 +272,11 @@ class Detector(StreamSupervisor):
                 wait(timeout=timeout_s)
             except Exception as exc:  # noqa: BLE001 - best effort on shutdown
                 LOG.warning("waiting for offline status publish raised %s", exc)
+        is_pub = getattr(info, "is_published", None)
+        if callable(is_pub) and not is_pub():
+            LOG.warning(
+                "offline status PUBACK was not confirmed within %.1fs", timeout_s
+            )
         return payload
 
     def run(self, max_frames: int = 0, max_seconds: float = 0.0, annotate: str = "") -> int:
@@ -262,14 +284,21 @@ class Detector(StreamSupervisor):
             self._annotate_candidate = None
             self._want_annotate = bool(annotate)
 
-        self.client.connect(self.cfg.mqtt_host, self.cfg.mqtt_port, self.cfg.mqtt_keepalive)
-        self.client.loop_start()
-        self.start_streams()
-
         deadline = time.monotonic() + max_seconds if max_seconds > 0 else float("inf")
         last_status = time.monotonic()
         annotated_written = False
+        annotate_attempted = False
+        mqtt_connected = False
+        loop_started = False
         try:
+            self.client.connect(
+                self.cfg.mqtt_host, self.cfg.mqtt_port, self.cfg.mqtt_keepalive
+            )
+            mqtt_connected = True
+            self.client.loop_start()
+            loop_started = True
+            self.start_streams()
+
             while not self.stop_event.is_set() and time.monotonic() < deadline:
                 self.stop_event.wait(0.1)
                 # A stream that hit a fatal source error -- a missing decoder
@@ -283,26 +312,62 @@ class Detector(StreamSupervisor):
                 if time.monotonic() - last_status >= self.cfg.status_interval_s:
                     self.publish_status()
                     last_status = time.monotonic()
-                if annotate and not annotated_written:
-                    annotated_written = self._flush_annotate(annotate)
+                if annotate and not annotated_written and not annotate_attempted:
+                    attempted, ok = self._flush_annotate(annotate)
+                    if attempted:
+                        annotate_attempted = True
+                        annotated_written = ok
                 if max_frames and self.published() >= max_frames:
                     break
         finally:
-            self.stop_streams()
+            try:
+                self.begin_shutdown()
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("begin_shutdown failed: %s", exc)
+            try:
+                self.stop_streams()
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("stop_streams failed: %s", exc)
+            if annotate and not annotated_written and not annotate_attempted:
+                attempted, ok = self._flush_annotate(annotate)
+                if attempted:
+                    annotate_attempted = True
+                    annotated_written = ok
             if annotate and not annotated_written:
-                try:
-                    self._flush_annotate(annotate)
-                except Exception as exc:  # noqa: BLE001 - never skip teardown
-                    LOG.warning("writing annotated frame to %s failed: %s", annotate, exc)
+                reason = "write failed" if annotate_attempted else "no detections observed"
+                LOG.warning(
+                    "annotated evidence frame %s was not written (%s)", annotate, reason
+                )
             # online=False: a clean exit means the LWT is discarded, so this
-            # retained payload is the last word.
-            self._publish_offline_status(timeout_s=2.0)
-            self.client.disconnect()
-            self.client.loop_stop()
-            self.backend.close_model()
+            # retained payload is the last word. Keep the network loop running
+            # until wait_for_publish completes so PUBACK can arrive.
+            if mqtt_connected:
+                try:
+                    self._publish_offline_status(timeout_s=2.0)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("offline status publish failed: %s", exc)
+                try:
+                    self.client.disconnect()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("mqtt disconnect failed: %s", exc)
+            if loop_started:
+                try:
+                    self.client.loop_stop()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("mqtt loop_stop failed: %s", exc)
+            try:
+                self.backend.close_model()
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("closing Hailo model failed: %s", exc)
             if self.preview_server is not None:
-                self.preview_server.shutdown()
-                self.preview_server.server_close()
+                try:
+                    self.preview_server.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("preview server shutdown failed: %s", exc)
+                try:
+                    self.preview_server.server_close()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("preview server socket close failed: %s", exc)
         published = self.published()
         inf = sorted(t for w in self.workers() for t in w.inference_times)
         LOG.info(
@@ -317,7 +382,7 @@ class Detector(StreamSupervisor):
         return published
 
 
-def write_annotated(frame: np.ndarray, payload: dict, path: str) -> None:
+def write_annotated(frame: np.ndarray, payload: dict, path: str) -> bool:
     """Draw boxes decoded from the PUBLISHED frame_norm bbox values.
 
     Reconstructing from the payload rather than from internal pixel boxes is
@@ -342,8 +407,12 @@ def write_annotated(frame: np.ndarray, payload: dict, path: str) -> None:
         f"backend={payload['health']['backend']} frame_id={payload['frame_id']}",
         (8, height - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1, cv2.LINE_AA,
     )
-    cv2.imwrite(path, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    ok = bool(cv2.imwrite(path, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92]))
+    if not ok:
+        LOG.warning("failed to write annotated evidence frame to %s", path)
+        return False
     LOG.info("annotated evidence frame written to %s", path)
+    return True
 
 
 def install_signal_handlers(detector: Detector) -> None:
