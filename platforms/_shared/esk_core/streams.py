@@ -32,6 +32,7 @@ import inspect
 import logging
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
@@ -48,6 +49,16 @@ OPEN_TIMEOUT_S = 8.0
 def now_ms() -> int:
     """Epoch milliseconds. The contract forbids seconds or floats."""
     return int(time.time() * 1000)
+
+
+def encode_stream_segment(stream_id: str) -> str:
+    """Percent-encode ``stream_id`` as one URL path segment (shared across platforms)."""
+    return urllib.parse.quote(stream_id, safe="")
+
+
+def decode_stream_segment(segment: str) -> str:
+    """Decode one URL path segment back to the original ``stream_id``."""
+    return urllib.parse.unquote(segment)
 
 
 class SourceLost(Exception):
@@ -171,6 +182,9 @@ class StreamWorker:
         self.frame_times: collections.deque[float] = collections.deque(maxlen=60)
         self.inference_times: collections.deque[float] = collections.deque(maxlen=200)
         self._frame_lock = threading.Lock()
+        self._publish_lock = threading.Lock()
+        self._open_cond = threading.Condition()
+        self._open_state = "pending"  # "pending" | "opened" | "failed"
         self.opened = threading.Event()
         self.open_error = ""
         self.open_deadline: float | None = None
@@ -190,34 +204,77 @@ class StreamWorker:
         return self.config.stream_id
 
     def start(self) -> None:
-        self.stop_event.clear()
+        with self._open_cond:
+            self.stop_event.clear()
+            self._open_state = "pending"
+            self.opened.clear()
         self.thread = threading.Thread(
             target=self._run, name=f"stream-{self.stream_id}", daemon=True
         )
         self.thread.start()
 
+    def cancel(self) -> None:
+        """Signal stop and wake any thread waiting on first-frame admission."""
+        with self._open_cond:
+            self.stop_event.set()
+            if self._open_state == "pending":
+                self._open_state = "failed"
+            self._open_cond.notify_all()
+
     def stop(self, join_timeout: float = 5.0) -> None:
-        self.stop_event.set()
+        self.cancel()
         if self.thread is not None and self.thread.is_alive():
             self.thread.join(timeout=join_timeout)
         self.state = "stopped"
 
-    def wait_until_open(self, timeout_s: float = OPEN_TIMEOUT_S) -> bool:
-        """True once the stream has produced a frame. Early on fatal, cancel or exit.
+    def wait_until_open(
+        self, timeout_s: float = OPEN_TIMEOUT_S, *, deadline: float | None = None
+    ) -> bool:
+        """Wait until first-frame admission, fatal/cancel, or absolute deadline.
 
-        Waiting the full timeout on a missing decoder plugin or during shutdown
-        would make every misconfigured add_stream or stop take the maximum time.
+        Both the control thread and capture worker arbitrate under
+        ``_open_cond`` against the same absolute deadline, so a late first
+        frame can never be admitted after the caller timed out.
         """
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.stop_event.is_set() or self.fatal is not None:
+        limit = deadline if deadline is not None else (time.monotonic() + timeout_s)
+        with self._open_cond:
+            while self._open_state == "pending":
+                if self.stop_event.is_set() or self.fatal is not None:
+                    self._open_state = "failed"
+                    self.stop_event.set()
+                    return False
+                if self.thread is not None and not self.thread.is_alive():
+                    self._open_state = "failed"
+                    return False
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    self._open_state = "failed"
+                    self.stop_event.set()
+                    return False
+                self._open_cond.wait(timeout=remaining)
+            return self._open_state == "opened"
+
+    def _admit_first_frame(self) -> bool:
+        """Single decision point admitting the first frame before ``open_deadline``."""
+        with self._open_cond:
+            if self._open_state == "opened":
+                return not self.stop_event.is_set()
+            if self._open_state != "pending" or self.stop_event.is_set():
                 return False
-            if self.opened.is_set():
-                return True
-            if self.thread is not None and not self.thread.is_alive():
-                return self.opened.is_set() and not self.stop_event.is_set()
-            time.sleep(0.05)
-        return self.opened.is_set() and not self.stop_event.is_set()
+            if self.open_deadline is not None and time.monotonic() >= self.open_deadline:
+                self._open_state = "failed"
+                self.stop_event.set()
+                if not self.open_error:
+                    self.open_error = (
+                        f"open budget expired before first frame: {self.config.source}"
+                    )
+                self._open_cond.notify_all()
+                return False
+            self._open_state = "opened"
+            self.open_deadline = None
+            self.opened.set()
+            self._open_cond.notify_all()
+            return True
 
     # -- frame store -----------------------------------------------------
     def put_frame(self, frame: Any) -> None:
@@ -289,9 +346,9 @@ class StreamWorker:
                         return
                     except TimeoutError as exc:
                         self.source = None
+                        self.open_error = f"open queue timeout: {exc}"
                         if self.stop_event.is_set():
                             return
-                        self.open_error = f"open queue timeout: {exc}"
                         LOG.warning("[%s] %s", self.stream_id, self.open_error)
                         if (
                             self.open_deadline is not None
@@ -365,21 +422,22 @@ class StreamWorker:
                     raise
                 if self.stop_event.is_set():
                     return
-                # "Open" means producing frames, not "the pipeline was built".
-                # Measured on an RK3588 against an unreachable RTSP URL: the
-                # GStreamer pipeline constructs and reports decode=hw before the
-                # connection is attempted, so signalling here rather than after
-                # open() is the difference between add_stream acking ok:true for
-                # a camera that does not exist and acking the refusal. The
-                # contract says ok:true means live; this is where that is true.
+                # "Open" means producing an inferred frame within the absolute
+                # budget, decided atomically under _open_cond so the control
+                # thread and worker never disagree on a late first frame.
+                if not self._admit_first_frame():
+                    return
                 self.put_frame(self.backend.frame_of(bundle))
-                self.opened.set()
                 self.frame_times.append(time.monotonic())
                 if self.publish(self.stream_id, payload) is not False:
                     self.published += 1
         finally:
             self._release()
             self.state = "stopped"
+            with self._open_cond:
+                if self._open_state == "pending":
+                    self._open_state = "failed"
+                self._open_cond.notify_all()
 
     def _release(self) -> None:
         source = self.source

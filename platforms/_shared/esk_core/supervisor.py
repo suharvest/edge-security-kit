@@ -25,12 +25,13 @@ import json
 import logging
 import threading
 import time
-import urllib.parse
 from contextlib import contextmanager
 from typing import Any
 
 from .control import CommandError, ControlHandler
-from .streams import OPEN_TIMEOUT_S, StreamConfig, StreamWorker, now_ms
+from .streams import (
+    OPEN_TIMEOUT_S, StreamConfig, StreamWorker, encode_stream_segment, now_ms,
+)
 
 LOG = logging.getLogger("esk.core.supervisor")
 
@@ -67,9 +68,8 @@ class StreamSupervisor:
     def begin_shutdown(self) -> None:
         """Close control and online-status gates and wait for in-flight work.
 
-        Signals ``stop_event`` on all registered workers while waiting so an
-        in-flight ``add_stream`` blocked in ``wait_until_open`` or ``open``
-        aborts promptly instead of waiting out ``OPEN_TIMEOUT_S``.
+        Cancels registered workers while waiting so an in-flight ``add_stream``
+        blocked in ``wait_until_open`` or ``open`` aborts promptly.
         """
         with self._state_cond:
             self._shutting_down = True
@@ -77,7 +77,7 @@ class StreamSupervisor:
                 with self._workers_lock:
                     pending = list(self._workers.values())
                 for worker in pending:
-                    worker.stop_event.set()
+                    worker.cancel()
                 if self._active_controls == 0 and self._active_online_publishes == 0:
                     return
                 self._state_cond.wait(timeout=0.05)
@@ -153,8 +153,13 @@ class StreamSupervisor:
             worker.start()
 
     def stop_streams(self) -> None:
-        for worker in self.workers():
+        workers = self.workers()
+        for worker in workers:
             worker.stop()
+        # Drain any in-flight publish that passed its early check before stop().
+        for worker in workers:
+            with worker._publish_lock:
+                pass
 
     def published(self) -> int:
         return sum(w.published for w in self.workers())
@@ -186,6 +191,8 @@ class StreamSupervisor:
                     return False
             if worker.stop_event.is_set():
                 return False
+        # Compute health and serialize outside _publish_lock / _workers_lock so
+        # health() never re-enters _workers_lock and other streams stay unblocked.
         message = {
             "schema": DETECTION_SCHEMA,
             "session_id": self.session_id,
@@ -193,9 +200,26 @@ class StreamSupervisor:
             **payload,
             "health": self.health(stream_id),
         }
+        encoded = json.dumps(message)
+        if worker is not None:
+            with worker._publish_lock:
+                if self.is_shutting_down() or worker.stop_event.is_set():
+                    return False
+                with self._workers_lock:
+                    if self._workers.get(stream_id) is not worker:
+                        return False
+                self.client.publish(
+                    f"{self.topic_base}/detections/{stream_id}",
+                    encoded,
+                    qos=0,
+                    retain=False,
+                )
+            return True
+        if self.is_shutting_down():
+            return False
         self.client.publish(
             f"{self.topic_base}/detections/{stream_id}",
-            json.dumps(message),
+            encoded,
             qos=0,
             retain=False,
         )
@@ -207,7 +231,7 @@ class StreamSupervisor:
             entry = worker.status_entry()
             if self.cfg.preview_enabled and self.cfg.preview_advertise_host:
                 base = f"http://{self.cfg.preview_advertise_host}:{self.cfg.preview_port}"
-                encoded_id = urllib.parse.quote(worker.stream_id, safe="")
+                encoded_id = encode_stream_segment(worker.stream_id)
                 entry["preview_url"] = f"{base}/preview/{encoded_id}.jpg"
                 # The refreshing-still page served by the same server. Without
                 # it the workbench "live view" button and the video wall tile
@@ -221,35 +245,14 @@ class StreamSupervisor:
 
     # -- control ---------------------------------------------------------
     def handle_control(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        """Apply one command and publish its ack. Returns the ack for tests."""
+        """Apply one command and publish its ack. Returns the ack for tests.
+
+        All validation, ``request_id`` deduplication/replay, and error shaping
+        live in :class:`ControlHandler`. During shutdown, replayed request IDs
+        still return their cached historical verdict while new mutations are
+        refused inside :meth:`_control_gate`.
+        """
         with self._state_cond:
-            if self._shutting_down:
-                # Still let ControlHandler ignore unrelated traffic and refuse
-                # valid requests cleanly without mutating workers or status.
-                if request.get("schema") != "sensecraft.command/1":
-                    return None
-                if str(request.get("device_id") or "") != self.cfg.device_id:
-                    return None
-                request_id = str(request.get("request_id") or "")
-                if not request_id:
-                    return None
-                command = str(request.get("command") or "")
-                ack = {
-                    "schema": "sensecraft.ack/1",
-                    "timestamp": now_ms(),
-                    "session_id": self.session_id,
-                    "device_id": self.cfg.device_id,
-                    "request_id": request_id,
-                    "command": command if command in (
-                        "set_conf_threshold", "add_stream", "remove_stream"
-                    ) else "set_conf_threshold",
-                    "ok": False,
-                    "error": "detector is shutting down",
-                }
-                self.client.publish(
-                    self.topic_cmd_ack, json.dumps(ack), qos=1, retain=False
-                )
-                return ack
             self._active_controls += 1
         try:
             ack = self.control.handle(request, self.session_id, now_ms())
@@ -289,21 +292,24 @@ class StreamSupervisor:
                 raise CommandError(
                     f"this detector is configured for at most {self.max_streams} streams"
                 )
+            if self.is_shutting_down():
+                raise CommandError("detector is shutting down")
             deadline = time.monotonic() + OPEN_TIMEOUT_S
             worker = self._create_worker(entry, open_deadline=deadline)
             worker.start()
-            if not worker.wait_until_open(OPEN_TIMEOUT_S) or self.is_shutting_down():
+            if not worker.wait_until_open(deadline=deadline) or self.is_shutting_down():
                 worker.stop()
                 with self._workers_lock:
                     if self._workers.get(stream_id) is worker:
                         self._workers.pop(stream_id, None)
+                with worker._publish_lock:
+                    pass
                 if self.is_shutting_down():
                     raise CommandError("detector is shutting down")
                 raise CommandError(
                     worker.open_error
                     or f"source did not open within {OPEN_TIMEOUT_S:g}s: {entry['source']}"
                 )
-            worker.open_deadline = None
             persisted = self._persist_streams()
             self.publish_status()
             return {
@@ -322,6 +328,10 @@ class StreamSupervisor:
             if worker is None:
                 raise CommandError(f"no such stream: {stream_id}")
             worker.stop()
+            # Drain any in-flight publish before advertising removal or allowing
+            # a same-ID replacement to start publishing on the same topic.
+            with worker._publish_lock:
+                pass
             persisted = self._persist_streams()
             self.publish_status()
             return {"stream_id": stream_id, "removed": True, "persisted": persisted}
